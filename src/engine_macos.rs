@@ -60,7 +60,6 @@ impl Engine {
             let input_format = input.outputFormatForBus(0);
             let input_rate = input_format.sampleRate().round() as u32;
             let input_channels = input_format.channelCount();
-            eprintln!("audio engine: voice_processing={} input={} Hz/{} channels output_node={:p} engine={:p} reply and earcon connected to this engine's main mixer", input.isVoiceProcessingEnabled(), input_rate, input_channels, &*output, &*engine);
             if input_rate == 0 {
                 return Err("no input sample rate".into());
             }

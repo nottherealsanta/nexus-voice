@@ -276,21 +276,11 @@ mod tests {
             .metrics
             .get("server_cpu_pct")
             .expect("server CPU samples");
-        println!(
-            "mach timebase: {:?}; parent={root} child={child}",
-            timebase()
-        );
-        println!(
-            "ps -o pid,ppid,%cpu:\n{}",
-            String::from_utf8_lossy(&ps.stdout)
-        );
-        println!(
-            "server_cpu_pct avg={:.2} peak={:.2} n={}",
-            metric.avg, metric.peak, metric.n
-        );
         assert!(
             metric.avg > 25.0,
-            "busy child must contribute to parent tree"
+            "busy child must contribute to parent tree: timebase={:?}, parent={root}, child={child}, ps={}, server_cpu_pct={metric:?}",
+            timebase(),
+            String::from_utf8_lossy(&ps.stdout)
         );
     }
 
