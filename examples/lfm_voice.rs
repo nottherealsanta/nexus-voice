@@ -1,12 +1,24 @@
 #[cfg(target_os = "macos")]
+mod aec_check;
+
+#[cfg(target_os = "macos")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use nexus_voice::{
         earcons::{synthesize, Earcon},
         engine::Engine,
     };
     use std::{thread, time::Duration};
-    if std::env::args().nth(1).as_deref() != Some("--earcon-demo") {
-        return Err("usage: lfm_voice --earcon-demo".into());
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("--aec-check") => {
+            return aec_check::run(
+                &args
+                    .next()
+                    .unwrap_or_else(|| "ws://127.0.0.1:7861/voice".into()),
+            )
+        }
+        Some("--earcon-demo") => (),
+        _ => return Err("usage: lfm_voice --earcon-demo | --aec-check [ws-url]".into()),
     }
     let engine = Engine::start_output_only(24_000)?;
     let rate = engine.input_rate();
