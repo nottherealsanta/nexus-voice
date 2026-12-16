@@ -25,6 +25,36 @@ pub struct VoiceConfig {
     pub wav_samples: Option<Vec<f32>>,
     pub sounds: bool,
     pub volume: f32,
+    /// Delay barge detection from the first audible reply sample.
+    pub barge_grace_ms: u64,
+}
+
+impl Default for VoiceConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            turn_check_url: String::new(),
+            headers: Vec::new(),
+            session_dir: PathBuf::new(),
+            server_pid: None,
+            wav_samples: None,
+            sounds: true,
+            volume: 1.0,
+            barge_grace_ms: 600,
+        }
+    }
+}
+
+fn in_barge_grace(
+    now: Instant,
+    play_from: Instant,
+    playing: bool,
+    had_audio: bool,
+    grace_ms: u64,
+) -> bool {
+    playing
+        && had_audio
+        && now.saturating_duration_since(play_from) < Duration::from_millis(grace_ms)
 }
 #[derive(Debug, Clone)]
 pub enum VoiceEvent {
@@ -115,6 +145,7 @@ impl Sound {
         self.enabled && Instant::now() < self.until + Duration::from_millis(150)
     }
 }
+
 fn save_wav(dir: &std::path::Path, turn: u32, samples: &[f32]) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let spec = hound::WavSpec {
@@ -163,6 +194,7 @@ fn run(
     let mut muted = false;
     let mut playback_until = Instant::now();
     let mut playback_from = Instant::now();
+    let mut reply_from = Instant::now();
     let mut thinking = false;
     let mut tick = Instant::now();
     let started = Instant::now();
@@ -215,14 +247,16 @@ fn run(
                 let now = Instant::now();
                 let playing = active.is_some() && now < playback_until + Duration::from_millis(120);
                 let audible = playing && now >= playback_from && now < playback_until;
-                actions.extend(detector.frame(
-                    frame,
-                    playing,
-                    audible,
-                    active.is_some(),
-                    ws.trelis,
-                    sound.guarded(),
-                ));
+                if !in_barge_grace(now, reply_from, playing, had_audio, config.barge_grace_ms) {
+                    actions.extend(detector.frame(
+                        frame,
+                        playing,
+                        audible,
+                        active.is_some(),
+                        ws.trelis,
+                        sound.guarded(),
+                    ));
+                }
             }
         }
         for action in actions {
@@ -287,6 +321,9 @@ fn run(
                 };
                 if playback_until <= now {
                     playback_from = start;
+                }
+                if !had_audio {
+                    reply_from = start;
                 }
                 playback_until =
                     start + Duration::from_secs_f64(samples.len() as f64 / ws.rate as f64);
@@ -365,4 +402,49 @@ fn run(
     )
     .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod grace_tests {
+    use super::*;
+
+    #[test]
+    fn grace_blocks_trelis_and_energy_until_first_audible_sample_plus_600ms() {
+        let start = Instant::now();
+        let play_from = start + Duration::from_millis(55);
+        let mut trelis = TurnDetector::new();
+        let mut energy = TurnDetector::new();
+        let grace_ms = VoiceConfig::default().barge_grace_ms;
+        assert_eq!(grace_ms, 600);
+        for elapsed_ms in (0..600).step_by(20) {
+            let now = play_from + Duration::from_millis(elapsed_ms);
+            if !in_barge_grace(now, play_from, true, true, grace_ms) {
+                assert!(trelis
+                    .frame([0.2; 320], true, true, true, true, false)
+                    .is_empty());
+                assert!(energy
+                    .frame([0.2; 320], true, true, true, false, false)
+                    .is_empty());
+            }
+            assert!(in_barge_grace(now, play_from, true, true, grace_ms));
+        }
+        assert!(in_barge_grace(start, play_from, true, true, grace_ms));
+        let now = play_from + Duration::from_millis(600);
+        assert!(!in_barge_grace(now, play_from, true, true, grace_ms));
+        assert!(trelis
+            .frame([0.2; 320], true, true, true, true, false)
+            .iter()
+            .any(|a| matches!(a, Action::BargeFrame(_))));
+        for _ in 0..4 {
+            assert!(!energy
+                .frame([0.2; 320], true, true, true, false, false)
+                .iter()
+                .any(|a| matches!(a, Action::Interrupt)));
+        }
+        assert!(energy
+            .frame([0.2; 320], true, true, true, false, false)
+            .iter()
+            .any(|a| matches!(a, Action::Interrupt)));
+        assert!(!in_barge_grace(now, play_from, true, true, 0));
+    }
 }

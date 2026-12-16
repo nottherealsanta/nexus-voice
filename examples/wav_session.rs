@@ -121,6 +121,7 @@ pub fn run(path: &str, args: Vec<String>) -> Result<(), Box<dyn Error>> {
         wav_samples: samples,
         sounds: true,
         volume: 1.0,
+        barge_grace_ms: VoiceConfig::default().barge_grace_ms,
     };
     let (mut handle, events) = VoiceSession::start(config);
     let mut last_line = String::new();
