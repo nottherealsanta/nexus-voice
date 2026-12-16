@@ -1,0 +1,11 @@
+[package]
+name = "nexus-voice"
+version = "0.10.0"
+edition = "2021"
+description = "Shared voice client for Nexus"
+license = "UNLICENSED"
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
