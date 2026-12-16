@@ -1,6 +1,6 @@
 # nexus-voice
 
-Work in progress: shared audio, turn detection and protocol primitives for the planned Nexus voice client. Network client and sessions are not yet implemented.
+Work in progress: shared audio, turn detection, protocol and blocking transport primitives for the planned Nexus voice client. The session controller is not yet implemented. `--wav` is a silent one-turn transport probe, not a voice session: it does not play audio, send `heard`, or exercise turn detection.
 
 ## Reference deviation
 

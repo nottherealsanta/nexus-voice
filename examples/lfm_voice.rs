@@ -1,5 +1,7 @@
 #[cfg(target_os = "macos")]
 mod aec_check;
+#[cfg(target_os = "macos")]
+mod wav_probe;
 
 #[cfg(target_os = "macos")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -16,6 +18,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .next()
                     .unwrap_or_else(|| "ws://127.0.0.1:7861/voice".into()),
             )
+        }
+        Some("--wav") => {
+            let path = args.next().ok_or("--wav requires a file")?;
+            let url = args
+                .next()
+                .unwrap_or_else(|| "ws://127.0.0.1:7861/voice".into());
+            return wav_probe::run(&path, &url);
         }
         Some("--engine-check") => {
             let engine = Engine::start(true, 24_000)?;
