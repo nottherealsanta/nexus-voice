@@ -21,10 +21,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("--wav") => {
             let path = args.next().ok_or("--wav requires a file")?;
-            let url = args
-                .next()
-                .unwrap_or_else(|| "ws://127.0.0.1:7861/voice".into());
-            return wav_session::run(&path, &url);
+            return wav_session::run(&path, args.collect());
         }
         Some("--engine-check") => {
             let engine = Engine::start(true, 24_000)?;

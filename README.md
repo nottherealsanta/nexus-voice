@@ -1,6 +1,14 @@
 # nexus-voice
 
-Work in progress: shared audio, turn detection, protocol and a macOS voice session controller. `--wav <16 kHz mono PCM16 file> [ws-url]` feeds the WAV through the real session in place of the microphone. Session WAVs and an event/duration `metrics.json` are written under the system temporary directory by the example. CPU, memory and GPU resource sampling are not yet implemented.
+Shared macOS voice session, automatic turn detection, audio engine and transport for Nexus clients. `--wav <16 kHz mono PCM16 file> [ws-url]` feeds a file through the session in place of the microphone; the example writes turn WAVs and `metrics.json` under the system temporary directory. It does not change the system volume or output device.
+
+## Public API
+
+On macOS, construct `session::VoiceConfig` with the WebSocket `url`, HTTP `turn_check_url`, extra `(name, value)` `headers`, `session_dir`, optional `server_pid`, optional 16 kHz mono `wav_samples`, `sounds`, and earcon `volume`. `VoiceSession::start(config)` returns `(VoiceHandle, Receiver<VoiceEvent>)`. The handle offers `mute`, `unmute`, `set_volume`, and blocking `stop`; dropping it also stops the session. Events include listening, turn sent, thinking, speaking, assistant text, tool, done, heard, barge, cancelled, errors, closure, turn checks, fallback and the final resource `Metrics` summary. `metrics.json` contains the duration, event log and resource summary/samples. GPU statistics describe the **whole device**, not only the server.
+
+For Core, pass the exact proxy URLs supplied by the caller and include `Authorization: Bearer <token>` in the headers for HTTP. Core's WebSocket endpoint authenticates with its `token` query parameter, and both endpoints require the active Manager holder's `stream_id`. The WAV example can construct these with `--wav file.wav --core http://127.0.0.1:port --stream-id ID --token TOKEN`; an existing Core event stream and Manager voice lease are required. Treat URLs containing tokens as secrets.
+
+The lower-level `client::Client` exposes blocking WebSocket turn, barge and control messages; `client::turn_check` performs the HTTP check. `turn::TurnDetector` and `engine::Resampler` are independently usable. `engine::Engine` provides macOS AVAudioEngine capture and playback. The session and engine are macOS-specific.
 
 ## Reference deviation
 

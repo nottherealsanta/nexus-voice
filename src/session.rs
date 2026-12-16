@@ -3,6 +3,7 @@ use crate::{
     client::{self, Client, Incoming},
     earcons::{self, Earcon},
     engine::Engine,
+    metrics::{MetricsSummary, Sampler},
     protocol::{Control, ServerMessage},
     turn::{Action, Frame, TurnDetector},
 };
@@ -19,6 +20,7 @@ pub struct VoiceConfig {
     pub turn_check_url: String,
     pub headers: Vec<(String, String)>,
     pub session_dir: PathBuf,
+    pub server_pid: Option<u32>,
     /// Optional 16 kHz mono samples fed in real time instead of microphone samples.
     pub wav_samples: Option<Vec<f32>>,
     pub sounds: bool,
@@ -40,6 +42,7 @@ pub enum VoiceEvent {
     Closed,
     TurnCheck { finished: bool },
     Fallback,
+    Metrics(MetricsSummary),
 }
 enum Command {
     Stop,
@@ -133,6 +136,7 @@ fn run(
     commands: Receiver<Command>,
     events: &Sender<VoiceEvent>,
 ) -> Result<(), String> {
+    let sampler = Sampler::start(config.server_pid);
     let mut ws = Client::connect(&config.url, &config.headers)?;
     ws.set_read_timeout(Some(Duration::from_millis(5)))
         .map_err(|e| e.to_string())?;
@@ -287,9 +291,11 @@ fn run(
                 playback_until =
                     start + Duration::from_secs_f64(samples.len() as f64 / ws.rate as f64);
                 engine.play_reply(&samples)?;
+                if !had_audio {
+                    emit(VoiceEvent::Speaking, &mut log);
+                }
                 had_audio = true;
                 thinking = false;
-                emit(VoiceEvent::Speaking, &mut log);
             }
             Some(Incoming::Json(msg)) => match msg {
                 ServerMessage::Text { text, turn } if active == Some(turn) => {
@@ -347,11 +353,13 @@ fn run(
     if sound.enabled {
         thread::sleep(sound.until.saturating_duration_since(Instant::now()));
     }
+    let summary = sampler.finish();
+    let _ = events.send(VoiceEvent::Metrics(summary.clone()));
     std::fs::create_dir_all(&config.session_dir).map_err(|e| e.to_string())?;
     std::fs::write(
         config.session_dir.join("metrics.json"),
         serde_json::to_vec_pretty(
-            &serde_json::json!({"duration_s":started.elapsed().as_secs_f64(),"events":log}),
+            &serde_json::json!({"duration_s":started.elapsed().as_secs_f64(),"events":log,"resources":summary}),
         )
         .map_err(|e| e.to_string())?,
     )
