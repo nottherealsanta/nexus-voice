@@ -1,6 +1,6 @@
 # nexus-voice
 
-Work in progress: shared audio, turn detection, protocol and blocking transport primitives for the planned Nexus voice client. The session controller is not yet implemented. `--wav` is a silent one-turn transport probe, not a voice session: it does not play audio, send `heard`, or exercise turn detection.
+Work in progress: shared audio, turn detection, protocol and a macOS voice session controller. `--wav <16 kHz mono PCM16 file> [ws-url]` feeds the WAV through the real session in place of the microphone. Session WAVs and an event/duration `metrics.json` are written under the system temporary directory by the example. CPU, memory and GPU resource sampling are not yet implemented.
 
 ## Reference deviation
 

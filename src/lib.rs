@@ -4,4 +4,6 @@ pub mod client;
 pub mod earcons;
 pub mod engine;
 pub mod protocol;
+#[cfg(target_os = "macos")]
+pub mod session;
 pub mod turn;

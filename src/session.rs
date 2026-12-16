@@ -1,0 +1,360 @@
+//! Threaded voice session controller.
+use crate::{
+    client::{self, Client, Incoming},
+    earcons::{self, Earcon},
+    engine::Engine,
+    protocol::{Control, ServerMessage},
+    turn::{Action, Frame, TurnDetector},
+};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, Sender},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+#[derive(Clone)]
+pub struct VoiceConfig {
+    pub url: String,
+    pub turn_check_url: String,
+    pub headers: Vec<(String, String)>,
+    pub session_dir: PathBuf,
+    /// Optional 16 kHz mono samples fed in real time instead of microphone samples.
+    pub wav_samples: Option<Vec<f32>>,
+    pub sounds: bool,
+    pub volume: f32,
+}
+#[derive(Debug, Clone)]
+pub enum VoiceEvent {
+    Listening,
+    TurnSent { turn: u32 },
+    Thinking,
+    Speaking,
+    Tool { name: String, text: String },
+    AssistantText { text: String },
+    Done,
+    Heard { turn: u32 },
+    Barge { reason: String },
+    Cancelled,
+    Error(String),
+    Closed,
+    TurnCheck { finished: bool },
+    Fallback,
+}
+enum Command {
+    Stop,
+    Mute(bool),
+    Volume(f32),
+}
+pub struct VoiceHandle {
+    tx: Sender<Command>,
+    thread: Option<JoinHandle<()>>,
+}
+impl VoiceHandle {
+    pub fn stop(&mut self) {
+        let _ = self.tx.send(Command::Stop);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+    pub fn mute(&self) {
+        let _ = self.tx.send(Command::Mute(true));
+    }
+    pub fn unmute(&self) {
+        let _ = self.tx.send(Command::Mute(false));
+    }
+    pub fn set_volume(&self, volume: f32) {
+        let _ = self.tx.send(Command::Volume(volume.clamp(0.0, 1.0)));
+    }
+}
+impl Drop for VoiceHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+pub struct VoiceSession;
+impl VoiceSession {
+    pub fn start(config: VoiceConfig) -> (VoiceHandle, Receiver<VoiceEvent>) {
+        let (tx, commands) = mpsc::channel();
+        let (events, rx) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            if let Err(e) = run(config, commands, &events) {
+                let _ = events.send(VoiceEvent::Error(e));
+            }
+            let _ = events.send(VoiceEvent::Closed);
+        });
+        (
+            VoiceHandle {
+                tx,
+                thread: Some(thread),
+            },
+            rx,
+        )
+    }
+}
+struct Sound {
+    until: Instant,
+    enabled: bool,
+    volume: f32,
+}
+impl Sound {
+    fn play(&mut self, engine: &Engine, sound: Earcon) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let samples = earcons::synthesize(sound, engine.input_rate(), self.volume);
+        engine.play_earcon(&samples)?;
+        self.until = self.until.max(Instant::now())
+            + Duration::from_secs_f64(samples.len() as f64 / engine.input_rate() as f64 + 0.05);
+        Ok(())
+    }
+    fn guarded(&self) -> bool {
+        self.enabled && Instant::now() < self.until + Duration::from_millis(150)
+    }
+}
+fn save_wav(dir: &std::path::Path, turn: u32, samples: &[f32]) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(dir.join(format!("turn{turn:02}.wav")), spec)
+        .map_err(|e| e.to_string())?;
+    for x in samples {
+        w.write_sample((x.clamp(-1.0, 1.0) * 32767.0) as i16)
+            .map_err(|e| e.to_string())?;
+    }
+    w.finalize().map_err(|e| e.to_string())
+}
+fn run(
+    config: VoiceConfig,
+    commands: Receiver<Command>,
+    events: &Sender<VoiceEvent>,
+) -> Result<(), String> {
+    let mut ws = Client::connect(&config.url, &config.headers)?;
+    ws.set_read_timeout(Some(Duration::from_millis(5)))
+        .map_err(|e| e.to_string())?;
+    let mut engine = Engine::start(true, ws.rate)?;
+    let mic = engine.take_frames().ok_or("missing microphone")?;
+    let mut sound = Sound {
+        until: Instant::now() - Duration::from_secs(1),
+        enabled: config.sounds,
+        volume: config.volume.clamp(0.0, 1.0),
+    };
+    let mut detector = TurnDetector::new();
+    let (check_tx, check_rx) = mpsc::channel::<(u64, Result<bool, String>)>();
+    let mut wav = config.wav_samples.as_ref().map(|s| {
+        let mut x = vec![0.0; 24_000];
+        x.extend_from_slice(s);
+        x
+    });
+    let mut wav_pos = 0;
+    let mut next_frame = Instant::now();
+    let mut active: Option<u32> = None;
+    let mut sequence = 0u32;
+    let mut done = false;
+    let mut had_audio = false;
+    let mut muted = false;
+    let mut playback_until = Instant::now();
+    let mut playback_from = Instant::now();
+    let mut thinking = false;
+    let mut tick = Instant::now();
+    let started = Instant::now();
+    let mut log = Vec::new();
+    let emit = |event: VoiceEvent, log: &mut Vec<serde_json::Value>| {
+        log.push(serde_json::json!({"seconds":started.elapsed().as_secs_f64(),"event":format!("{event:?}")}));
+        let _ = events.send(event);
+    };
+    emit(VoiceEvent::Listening, &mut log);
+    let mut stop = false;
+    while !stop {
+        while let Ok(cmd) = commands.try_recv() {
+            match cmd {
+                Command::Stop => stop = true,
+                Command::Mute(v) => muted = v,
+                Command::Volume(v) => sound.volume = v,
+            }
+        }
+        if stop {
+            break;
+        }
+        if thinking && Instant::now() >= tick {
+            sound.play(&engine, Earcon::Tick)?;
+            tick = Instant::now() + Duration::from_millis(800);
+        }
+        let mut actions = Vec::new();
+        while let Ok((id, result)) = check_rx.try_recv() {
+            if let Ok(finished) = result {
+                emit(VoiceEvent::TurnCheck { finished }, &mut log);
+                actions.extend(detector.check_result(id, finished));
+            }
+        }
+        let frame: Option<Frame> = if let Some(samples) = wav.as_mut() {
+            while mic.try_recv().is_ok() {}
+            if Instant::now() >= next_frame {
+                next_frame += Duration::from_millis(20);
+                let mut frame = [0.0; 320];
+                let n = samples.len().saturating_sub(wav_pos).min(320);
+                frame[..n].copy_from_slice(&samples[wav_pos..wav_pos + n]);
+                wav_pos += n;
+                Some(frame)
+            } else {
+                None
+            }
+        } else {
+            mic.try_recv().ok()
+        };
+        if let Some(frame) = frame {
+            if !muted {
+                let now = Instant::now();
+                let playing = active.is_some() && now < playback_until + Duration::from_millis(120);
+                let audible = playing && now >= playback_from && now < playback_until;
+                actions.extend(detector.frame(
+                    frame,
+                    playing,
+                    audible,
+                    active.is_some(),
+                    ws.trelis,
+                    sound.guarded(),
+                ));
+            }
+        }
+        for action in actions {
+            match action {
+                Action::Calibrated => {
+                    sound.play(&engine, Earcon::Ready)?;
+                }
+                Action::CaptureStarted { .. } => (),
+                Action::Interrupt => {
+                    if let Some(turn) = active.take() {
+                        engine.stop_reply();
+                        playback_until = Instant::now() - Duration::from_secs(1);
+                        ws.control(Control::Cancel { turn })?;
+                        thinking = false;
+                    }
+                }
+                Action::BargeFrame(frame) => {
+                    if let Some(turn) = active {
+                        ws.send_barge(turn, &frame.map(|x| (x.clamp(-1.0, 1.0) * 32767.0) as i16))?;
+                    }
+                }
+                Action::PlaybackStopped => {
+                    if let Some(turn) = active {
+                        ws.control(Control::PlaybackStopped { turn })?;
+                    }
+                }
+                Action::Fallback => emit(VoiceEvent::Fallback, &mut log),
+                Action::Check { id, samples } => {
+                    let url = config.turn_check_url.clone();
+                    let headers = config.headers.clone();
+                    let tx = check_tx.clone();
+                    thread::spawn(move || {
+                        let result = client::turn_check(&url, &headers, &samples);
+                        let _ = tx.send((id, result));
+                    });
+                }
+                Action::Send(samples) => {
+                    sequence += 1;
+                    active = Some(sequence);
+                    done = false;
+                    had_audio = false;
+                    playback_until = Instant::now() - Duration::from_secs(1);
+                    save_wav(&config.session_dir, sequence, &samples)?;
+                    ws.send_turn(sequence, &samples)?;
+                    emit(VoiceEvent::TurnSent { turn: sequence }, &mut log);
+                    emit(VoiceEvent::Thinking, &mut log);
+                    thinking = true;
+                    sound.play(&engine, Earcon::Pop)?;
+                    tick = Instant::now() + Duration::from_millis(800);
+                }
+            }
+        }
+        match ws.receive()? {
+            Some(Incoming::Audio { turn, samples })
+                if active == Some(turn) && !samples.is_empty() =>
+            {
+                let now = Instant::now();
+                let start = if playback_until > now {
+                    playback_until
+                } else {
+                    now + Duration::from_millis(55)
+                };
+                if playback_until <= now {
+                    playback_from = start;
+                }
+                playback_until =
+                    start + Duration::from_secs_f64(samples.len() as f64 / ws.rate as f64);
+                engine.play_reply(&samples)?;
+                had_audio = true;
+                thinking = false;
+                emit(VoiceEvent::Speaking, &mut log);
+            }
+            Some(Incoming::Json(msg)) => match msg {
+                ServerMessage::Text { text, turn } if active == Some(turn) => {
+                    emit(VoiceEvent::AssistantText { text }, &mut log)
+                }
+                ServerMessage::Tool { name, text, turn } if active == Some(turn) => {
+                    emit(VoiceEvent::Tool { name, text }, &mut log);
+                    sound.play(&engine, Earcon::Tool)?;
+                    thinking = true;
+                    tick = Instant::now() + Duration::from_millis(800);
+                }
+                ServerMessage::Done { turn, .. } if active == Some(turn) => {
+                    done = true;
+                    thinking = false;
+                    emit(VoiceEvent::Done, &mut log);
+                }
+                ServerMessage::Barge { turn, reason } if active == Some(turn) => {
+                    engine.stop_reply();
+                    playback_until = Instant::now() - Duration::from_secs(1);
+                    active = None;
+                    thinking = false;
+                    detector.server_barge();
+                    sound.play(&engine, Earcon::Interrupted)?;
+                    emit(VoiceEvent::Barge { reason }, &mut log);
+                }
+                ServerMessage::Cancelled { turn } if active == Some(turn) => {
+                    active = None;
+                    thinking = false;
+                    emit(VoiceEvent::Cancelled, &mut log);
+                }
+                ServerMessage::Error { text, turn } if active == Some(turn) => {
+                    active = None;
+                    thinking = false;
+                    sound.play(&engine, Earcon::Error)?;
+                    emit(VoiceEvent::Error(text), &mut log);
+                }
+                _ => (),
+            },
+            Some(Incoming::Closed) => break,
+            _ => (),
+        }
+        if done && !engine.reply_playing() {
+            if let Some(turn) = active.take() {
+                if had_audio {
+                    ws.control(Control::Heard { turn })?;
+                    emit(VoiceEvent::Heard { turn }, &mut log);
+                }
+                sound.play(&engine, Earcon::Ready)?;
+                emit(VoiceEvent::Listening, &mut log);
+            }
+            done = false;
+        }
+    }
+    sound.play(&engine, Earcon::Goodbye)?;
+    if sound.enabled {
+        thread::sleep(sound.until.saturating_duration_since(Instant::now()));
+    }
+    std::fs::create_dir_all(&config.session_dir).map_err(|e| e.to_string())?;
+    std::fs::write(
+        config.session_dir.join("metrics.json"),
+        serde_json::to_vec_pretty(
+            &serde_json::json!({"duration_s":started.elapsed().as_secs_f64(),"events":log}),
+        )
+        .map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}

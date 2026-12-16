@@ -15,6 +15,7 @@ pub enum Action {
     Interrupt,
     BargeFrame(Box<Frame>),
     PlaybackStopped,
+    Fallback,
     Check { id: u64, samples: Vec<f32> },
     Send(Vec<f32>),
 }
@@ -185,6 +186,7 @@ impl TurnDetector {
         self.trailing = if speaking { 0 } else { self.trailing + 1 };
         if self.trailing >= FALLBACK && self.loud_run == 0 {
             if self.voiced >= 7 {
+                out.push(Action::Fallback);
                 self.finish(&mut out);
             } else {
                 self.reset_capture();
