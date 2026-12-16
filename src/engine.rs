@@ -7,6 +7,21 @@
 
 use std::collections::VecDeque;
 
+#[cfg(target_os = "macos")]
+#[path = "engine_macos.rs"]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::Engine;
+
+#[cfg(not(target_os = "macos"))]
+pub struct Engine;
+#[cfg(not(target_os = "macos"))]
+impl Engine {
+    pub fn start(_voice_processing: bool, _rate_out: u32) -> Result<Self, &'static str> {
+        Err("Unsupported: AVAudioEngine requires macOS")
+    }
+}
+
 /// Converts arbitrary mono input chunks into 320-sample 16 kHz frames.
 pub struct Resampler {
     rate: u32,

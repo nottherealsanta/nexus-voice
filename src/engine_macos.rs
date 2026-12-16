@@ -1,0 +1,221 @@
+use super::Resampler;
+use block2::RcBlock;
+use objc2::{rc::Retained, AllocAnyThread};
+use objc2_avf_audio::{
+    AVAudioEngine, AVAudioFormat, AVAudioInputNode, AVAudioPCMBuffer, AVAudioPlayerNode,
+    AVAudioPlayerNodeCompletionCallbackType, AVAudioTime,
+};
+use std::{
+    ptr::NonNull,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, Receiver},
+        Arc,
+    },
+    thread,
+};
+
+extern "C" {
+    fn mach_absolute_time() -> u64;
+}
+
+pub struct Engine {
+    engine: Retained<AVAudioEngine>,
+    input: Retained<AVAudioInputNode>,
+    reply: Retained<AVAudioPlayerNode>,
+    earcon: Retained<AVAudioPlayerNode>,
+    reply_format: Retained<AVAudioFormat>,
+    earcon_format: Retained<AVAudioFormat>,
+    input_rate: u32,
+    capture: bool,
+    pending: Arc<AtomicUsize>,
+    frames: Option<Receiver<[f32; 320]>>,
+}
+
+impl Engine {
+    pub fn start(voice_processing: bool, rate_out: u32) -> Result<Self, String> {
+        Self::create(voice_processing, rate_out, true)
+    }
+    /// Start playback without installing a microphone tap (for the earcon demo).
+    pub fn start_output_only(rate_out: u32) -> Result<Self, String> {
+        Self::create(false, rate_out, false)
+    }
+    fn create(voice_processing: bool, rate_out: u32, capture: bool) -> Result<Self, String> {
+        if rate_out == 0 {
+            return Err("invalid output rate".into());
+        }
+        unsafe {
+            let engine = AVAudioEngine::new();
+            let input = engine.inputNode();
+            let output = engine.outputNode();
+            if voice_processing {
+                input
+                    .setVoiceProcessingEnabled_error(true)
+                    .map_err(|e| format!("voice processing: {e:?}"))?;
+            }
+            let input_format = input.outputFormatForBus(0);
+            let input_rate = input_format.sampleRate().round() as u32;
+            if input_rate == 0 {
+                return Err("no input sample rate".into());
+            }
+            let earcon_format = format(input_rate)?;
+            let reply_format = format(rate_out)?;
+            let mixer = engine.mainMixerNode();
+            if voice_processing {
+                engine.connect_to_format(&mixer, &output, Some(&earcon_format));
+            }
+            let reply = AVAudioPlayerNode::new();
+            let earcon = AVAudioPlayerNode::new();
+            engine.attachNode(&reply);
+            engine.attachNode(&earcon);
+            engine.connect_to_format(&reply, &mixer, Some(&reply_format));
+            engine.connect_to_format(&earcon, &mixer, Some(&earcon_format));
+            let frames = if capture {
+                let (chunks_tx, chunks_rx) = mpsc::sync_channel::<Vec<f32>>(32);
+                let (frames_tx, frames_rx) = mpsc::sync_channel(100);
+                thread::spawn(move || {
+                    let mut resampler = Resampler::new(input_rate).expect("valid rate");
+                    while let Ok(chunk) = chunks_rx.recv() {
+                        for frame in resampler.push(&chunk) {
+                            if frames_tx.try_send(frame).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+                let tap = RcBlock::new(
+                    move |buffer: NonNull<AVAudioPCMBuffer>, _when: NonNull<AVAudioTime>| {
+                        let buffer = buffer.as_ref();
+                        let n = buffer.frameLength() as usize;
+                        let channels = buffer.floatChannelData();
+                        if !channels.is_null() && n > 0 {
+                            let data = std::slice::from_raw_parts((*channels).as_ptr(), n);
+                            let _ = chunks_tx.try_send(data.to_vec());
+                        }
+                    },
+                );
+                input.installTapOnBus_bufferSize_format_block(
+                    0,
+                    1920,
+                    Some(&input_format),
+                    RcBlock::as_ptr(&tap),
+                );
+                Some(frames_rx)
+            } else {
+                None
+            };
+            engine.prepare();
+            if let Err(e) = engine.startAndReturnError() {
+                if capture {
+                    input.removeTapOnBus(0);
+                }
+                return Err(format!("AVAudioEngine start: {e:?}"));
+            }
+            Ok(Self {
+                engine,
+                input,
+                reply,
+                earcon,
+                reply_format,
+                earcon_format,
+                input_rate,
+                capture,
+                pending: Arc::new(AtomicUsize::new(0)),
+                frames,
+            })
+        }
+    }
+    pub fn input_rate(&self) -> u32 {
+        self.input_rate
+    }
+    pub fn take_frames(&mut self) -> Option<Receiver<[f32; 320]>> {
+        self.frames.take()
+    }
+    pub fn play_reply(&mut self, pcm16: &[i16]) -> Result<(), String> {
+        if pcm16.is_empty() {
+            return Ok(());
+        }
+        let samples: Vec<f32> = pcm16.iter().map(|x| *x as f32 / 32768.0).collect();
+        unsafe {
+            let buffer = pcm_buffer(&self.reply_format, &samples)?;
+            let start = self.pending.load(Ordering::SeqCst) == 0;
+            if start {
+                self.reply.stop();
+            }
+            let pending = Arc::clone(&self.pending);
+            pending.fetch_add(1, Ordering::SeqCst);
+            let done = RcBlock::new(move |_: AVAudioPlayerNodeCompletionCallbackType| {
+                let _ =
+                    pending.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            });
+            self.reply
+                .scheduleBuffer_completionCallbackType_completionHandler(
+                    &buffer,
+                    AVAudioPlayerNodeCompletionCallbackType::DataPlayedBack,
+                    RcBlock::as_ptr(&done),
+                );
+            if start {
+                let now = mach_absolute_time();
+                let at =
+                    AVAudioTime::timeWithHostTime(now + AVAudioTime::hostTimeForSeconds(0.055));
+                self.reply.playAtTime(Some(&at));
+            }
+        }
+        Ok(())
+    }
+    pub fn stop_reply(&mut self) {
+        unsafe {
+            self.reply.stop();
+        }
+        self.pending = Arc::new(AtomicUsize::new(0));
+    }
+    pub fn reply_playing(&self) -> bool {
+        self.pending.load(Ordering::SeqCst) != 0
+    }
+    pub fn play_earcon(&self, samples: &[f32]) -> Result<(), String> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let buffer = pcm_buffer(&self.earcon_format, samples)?;
+            self.earcon
+                .scheduleBuffer_completionHandler(&buffer, std::ptr::null_mut());
+            if !self.earcon.isPlaying() {
+                self.earcon.play();
+            }
+        }
+        Ok(())
+    }
+}
+impl Drop for Engine {
+    fn drop(&mut self) {
+        unsafe {
+            self.reply.stop();
+            self.earcon.stop();
+            if self.capture {
+                self.input.removeTapOnBus(0);
+            }
+            self.engine.stop();
+        }
+    }
+}
+unsafe fn format(rate: u32) -> Result<Retained<AVAudioFormat>, String> {
+    AVAudioFormat::initStandardFormatWithSampleRate_channels(AVAudioFormat::alloc(), rate as f64, 1)
+        .ok_or_else(|| "invalid audio format".into())
+}
+unsafe fn pcm_buffer(
+    format: &AVAudioFormat,
+    samples: &[f32],
+) -> Result<Retained<AVAudioPCMBuffer>, String> {
+    let len = u32::try_from(samples.len()).map_err(|_| "audio buffer too large")?;
+    let buffer =
+        AVAudioPCMBuffer::initWithPCMFormat_frameCapacity(AVAudioPCMBuffer::alloc(), format, len)
+            .ok_or("audio buffer allocation failed")?;
+    buffer.setFrameLength(len);
+    let channels = buffer.floatChannelData();
+    if channels.is_null() {
+        return Err("no float audio channel".into());
+    }
+    std::ptr::copy_nonoverlapping(samples.as_ptr(), (*channels).as_ptr(), samples.len());
+    Ok(buffer)
+}
