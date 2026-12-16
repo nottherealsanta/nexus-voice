@@ -13,6 +13,7 @@ pub fn run(path: &str, args: Vec<String>) -> Result<(), Box<dyn Error>> {
     let mut stream = None;
     let mut token = None;
     let mut server_pid = None;
+    let mut seconds: Option<f64> = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -22,6 +23,7 @@ pub fn run(path: &str, args: Vec<String>) -> Result<(), Box<dyn Error>> {
             "--server-pid" => {
                 server_pid = Some(args.next().ok_or("--server-pid requires pid")?.parse()?)
             }
+            "--seconds" => seconds = Some(args.next().ok_or("--seconds requires value")?.parse()?),
             _ if arg.starts_with("ws://") || arg.starts_with("wss://") => url = arg,
             _ => return Err(format!("unknown argument: {arg}").into()),
         }
@@ -76,42 +78,70 @@ pub fn run(path: &str, args: Vec<String>) -> Result<(), Box<dyn Error>> {
             vec![("Origin".into(), origin)],
         )
     };
-    let mut reader = hound::WavReader::open(path)?;
-    let spec = reader.spec();
-    if spec.channels != 1 || spec.sample_rate != 16_000 || spec.bits_per_sample != 16 {
-        return Err("expected 16 kHz mono PCM16 WAV".into());
-    }
-    let samples = reader
-        .samples::<i16>()
-        .map(|x| x.map(|s| s as f32 / 32768.0))
-        .collect::<Result<Vec<_>, _>>()?;
-    let name = std::path::Path::new(path)
-        .file_stem()
-        .unwrap_or_default()
-        .to_string_lossy();
+    // `-` means the live microphone (through VoiceProcessingIO) instead of a WAV file.
+    let mic = path == "-";
+    let samples = if mic {
+        None
+    } else {
+        let mut reader = hound::WavReader::open(path)?;
+        let spec = reader.spec();
+        if spec.channels != 1 || spec.sample_rate != 16_000 || spec.bits_per_sample != 16 {
+            return Err("expected 16 kHz mono PCM16 WAV".into());
+        }
+        Some(
+            reader
+                .samples::<i16>()
+                .map(|x| x.map(|s| s as f32 / 32768.0))
+                .collect::<Result<Vec<_>, _>>()?,
+        )
+    };
+    let name = if mic {
+        format!("mic-{}", std::process::id())
+    } else {
+        std::path::Path::new(path)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    };
+    let started = std::time::Instant::now();
+    let deadline = match seconds {
+        Some(s) if s.is_finite() && s >= 0.0 => {
+            Some(started + Duration::try_from_secs_f64(s).map_err(|_| "--seconds is too large")?)
+        }
+        Some(_) => return Err("--seconds must be a non-negative finite number".into()),
+        None => None,
+    };
     let config = VoiceConfig {
         url,
         turn_check_url: check_url,
         headers,
         session_dir: std::env::temp_dir().join(format!("nexus-voice-{name}")),
         server_pid,
-        wav_samples: Some(samples),
+        wav_samples: samples,
         sounds: true,
         volume: 1.0,
     };
     let (mut handle, events) = VoiceSession::start(config);
+    let mut last_line = String::new();
     let interrupted = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&interrupted);
     ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))?;
     loop {
-        if interrupted.load(Ordering::SeqCst) {
+        if interrupted.load(Ordering::SeqCst)
+            || deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        {
             break;
         }
         match events.recv_timeout(Duration::from_millis(200)) {
             Ok(event) => {
-                println!("{event:?}");
+                let line = format!("{event:?}");
+                if !mic || line != last_line {
+                    println!("[{:7.2}s] {line}", started.elapsed().as_secs_f64());
+                }
+                last_line = line;
                 match event {
-                    VoiceEvent::Heard { .. } => break,
+                    VoiceEvent::Heard { .. } if !mic => break,
                     VoiceEvent::Closed => {
                         return Err("session closed before playback completed".into())
                     }

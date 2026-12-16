@@ -23,6 +23,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let path = args.next().ok_or("--wav requires a file")?;
             return wav_session::run(&path, args.collect());
         }
+        Some("--mic") => return wav_session::run("-", args.collect()),
         Some("--engine-check") => {
             let engine = Engine::start(true, 24_000)?;
             println!(
@@ -34,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         Some("--earcon-demo") => (),
-        _ => return Err("usage: lfm_voice --earcon-demo | --aec-check [ws-url]".into()),
+        _ => return Err("usage: lfm_voice --mic [--seconds N] | --wav FILE | --earcon-demo | --aec-check [ws-url]".into()),
     }
     let engine = Engine::start_output_only(24_000)?;
     let rate = engine.input_rate();

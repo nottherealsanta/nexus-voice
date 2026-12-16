@@ -42,7 +42,34 @@ pub fn parse_ioreg(text: &str) -> BTreeMap<String, i64> {
 #[link(name = "proc")]
 extern "C" {
     fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut std::ffi::c_void) -> i32;
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
 }
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
+#[cfg(target_os = "macos")]
+fn timebase() -> Option<(u32, u32)> {
+    let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
+    if unsafe { mach_timebase_info(&mut info) } == 0 && info.numer != 0 && info.denom != 0 {
+        Some((info.numer, info.denom))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn timebase() -> Option<(u32, u32)> {
+    None
+}
+
+fn cpu_percent(ticks: u64, elapsed_seconds: f64, numer: u32, denom: u32) -> f64 {
+    ticks as f64 * numer as f64 / denom as f64 / 1e9 / elapsed_seconds * 100.0
+}
+
 #[cfg(target_os = "macos")]
 fn usage(pid: i32) -> Option<(u64, u64)> {
     let mut buf = [0u64; 64];
@@ -61,6 +88,7 @@ fn sample(
     server_pid: Option<u32>,
     start: Instant,
     previous: &mut BTreeMap<u32, (u64, Instant)>,
+    timebase: Option<(u32, u32)>,
 ) -> BTreeMap<String, f64> {
     let mut row = BTreeMap::new();
     row.insert("t".into(), start.elapsed().as_secs_f64());
@@ -78,8 +106,9 @@ fn sample(
         let mut read_usage = |pid: u32| {
             usage(pid as i32).map(|(cpu, bytes)| {
                 let pct = previous.insert(pid, (cpu, now)).and_then(|(old, time)| {
+                    let (numer, denom) = timebase?;
                     cpu.checked_sub(old).map(|delta| {
-                        delta as f64 / 1e9 / now.duration_since(time).as_secs_f64() * 100.0
+                        cpu_percent(delta, now.duration_since(time).as_secs_f64(), numer, denom)
                     })
                 });
                 (pct, bytes)
@@ -184,8 +213,9 @@ impl Sampler {
             let start = Instant::now();
             let mut samples = Vec::new();
             let mut previous = BTreeMap::new();
+            let timebase = timebase();
             loop {
-                samples.push(sample(server_pid, start, &mut previous));
+                samples.push(sample(server_pid, start, &mut previous, timebase));
                 if !matches!(
                     rx.recv_timeout(Duration::from_secs(1)),
                     Err(mpsc::RecvTimeoutError::Timeout)
@@ -205,6 +235,65 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cpu_time_uses_mach_timebase() {
+        // 24 million ticks at 125/3 ns per tick is one CPU second.
+        assert!((cpu_percent(24_000_000, 1.0, 125, 3) - 100.0).abs() < 1e-9);
+        assert!((cpu_percent(24_000_000, 2.0, 125, 3) - 50.0).abs() < 1e-9);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "starts a CPU-intensive child process for live verification"]
+    fn busy_child_matches_ps() {
+        use std::{
+            io::{BufRead, BufReader},
+            process::Stdio,
+        };
+        let mut parent = Command::new("sh")
+            .args(["-c", "yes >/dev/null & child=$!; echo $child; wait $child"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(parent.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let child: u32 = line.trim().parse().unwrap();
+        let root = parent.id();
+        let sampler = Sampler::start(Some(root));
+        thread::sleep(Duration::from_millis(3500));
+        let ps = Command::new("ps")
+            .args(["-o", "pid=,ppid=,%cpu=", "-p", &format!("{root},{child}")])
+            .output()
+            .unwrap();
+        let summary = sampler.finish();
+        let _ = Command::new("kill")
+            .args(["-TERM", &child.to_string()])
+            .status();
+        let _ = parent.wait();
+        let metric = summary
+            .metrics
+            .get("server_cpu_pct")
+            .expect("server CPU samples");
+        println!(
+            "mach timebase: {:?}; parent={root} child={child}",
+            timebase()
+        );
+        println!(
+            "ps -o pid,ppid,%cpu:\n{}",
+            String::from_utf8_lossy(&ps.stdout)
+        );
+        println!(
+            "server_cpu_pct avg={:.2} peak={:.2} n={}",
+            metric.avg, metric.peak, metric.n
+        );
+        assert!(
+            metric.avg > 25.0,
+            "busy child must contribute to parent tree"
+        );
+    }
+
     #[test]
     fn captured_ioreg_sample() {
         let text = r#"    | |   \"PerformanceStatistics\" = {\"In use system memory (driver)\"=0,\"Alloc system memory\"=46105362432,\"Tiler Utilization %\"=20,\"Renderer Utilization %\"=20,\"Device Utilization %\"=20,\"In use system memory\"=388890624}"#.replace("\\\"","\"");
