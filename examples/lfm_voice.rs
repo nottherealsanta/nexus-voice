@@ -17,6 +17,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .unwrap_or_else(|| "ws://127.0.0.1:7861/voice".into()),
             )
         }
+        Some("--engine-check") => {
+            let engine = Engine::start(true, 24_000)?;
+            println!(
+                "vpio_active={} input_format={} Hz/{} channels",
+                engine.voice_processing_enabled(),
+                engine.input_rate(),
+                engine.input_channels()
+            );
+            return Ok(());
+        }
         Some("--earcon-demo") => (),
         _ => return Err("usage: lfm_voice --earcon-demo | --aec-check [ws-url]".into()),
     }

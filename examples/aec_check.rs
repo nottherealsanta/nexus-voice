@@ -83,36 +83,28 @@ fn check(url: &str, vp: bool, rate: u32, playback: &[i16]) -> Result<f64, Box<dy
         return Err(format!("fixture rate {rate} differs from server {server_rate}").into());
     }
     let mut engine = Engine::start(vp, rate)?;
+    println!(
+        "vpio_requested={vp} vpio_active={} input_format={} Hz/{} channels",
+        engine.voice_processing_enabled(),
+        engine.input_rate(),
+        engine.input_channels()
+    );
+    if engine.voice_processing_enabled() != vp {
+        return Err("Voice processing state does not match request".into());
+    }
     let frames = engine.take_frames().ok_or("no input frames")?;
-    let ambient_end = Instant::now() + Duration::from_millis(1500);
-    let mut ambient = Vec::new();
-    while Instant::now() < ambient_end {
-        ambient.push(rms(&frames.recv_timeout(Duration::from_secs(2))?));
-    }
-    let mut sorted = ambient.iter().skip(10).copied().collect::<Vec<_>>();
-    sorted.sort_by(f64::total_cmp);
-    if sorted.is_empty() {
-        return Err("no ambient frames".into());
-    }
-    let floor = sorted[sorted.len() / 5];
-    let threshold = 0.020_f64.max(floor * 1.7).max(floor + 0.004);
-    engine.play_reply(playback)?;
+    let raw = engine.take_raw_chunks().ok_or("no raw input")?;
+    std::thread::sleep(Duration::from_millis(1500));
+    let t_play = engine.captured_samples();
+    while frames.try_recv().is_ok() {}
+    engine.play_reply_immediate(playback)?;
     let start = Instant::now();
     let duration = Duration::from_secs_f64(playback.len() as f64 / rate as f64);
-    let mut levels = Vec::new();
     let mut trigger = None;
-    let mut loud_run = 0;
-    let mut energy = None;
     while start.elapsed() < duration + Duration::from_millis(600) {
         let frame = frames.recv_timeout(Duration::from_secs(2))?;
         let elapsed = start.elapsed();
-        if elapsed >= Duration::from_millis(55) && elapsed < duration + Duration::from_millis(55) {
-            let level = rms(&frame);
-            levels.push(level);
-            loud_run = if level > threshold { loud_run + 1 } else { 0 };
-            if loud_run >= 5 && energy.is_none() {
-                energy = Some(elapsed.as_secs_f64());
-            }
+        if elapsed >= Duration::from_millis(100) && elapsed < duration {
             let pcm = frame.map(|x| (x.clamp(-1.0, 1.0) * 32767.0) as i16);
             if trigger.is_none() {
                 ws.send(Message::Binary(encode_barge(1, &pcm)?.into()))?;
@@ -137,16 +129,65 @@ fn check(url: &str, vp: bool, rate: u32, playback: &[i16]) -> Result<f64, Box<dy
             }
         }
     }
-    if levels.len() < 10 {
-        return Err("insufficient recorded playback frames".into());
+    if engine.raw_dropped() != 0 {
+        return Err("raw capture overflow; invalid measurement".into());
     }
-    let play = &levels[5..];
+    let captured: Vec<f32> = raw.try_iter().flatten().collect();
+    let size = (engine.input_rate() as f64 * 0.02).round() as usize;
+    let levels: Vec<f64> = captured.chunks_exact(size).map(rms).collect();
+    let pre = (t_play / size).saturating_sub(1);
+    let ambient = levels
+        .get(if pre > 12 { 10 } else { 0 }..pre)
+        .ok_or("missing ambient frames")?;
+    if ambient.is_empty() {
+        return Err("no ambient frames".into());
+    }
+    let mut sorted = ambient.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let floor = sorted[sorted.len() / 5];
+    let threshold = 0.020_f64.max(floor * 1.7).max(floor + 0.004);
+    let start_index = pre + 5;
+    let end_index = start_index + (playback.len() as f64 / rate as f64 / 0.02) as usize - 5;
+    let play = levels
+        .get(start_index..end_index)
+        .ok_or("insufficient recorded playback frames")?;
     let echo = (play.iter().map(|x| x * x).sum::<f64>() / play.len() as f64).sqrt();
-    println!("vpio_{} ambient_floor={floor:.5} echo_rms={echo:.5} threshold={threshold:.5} energy_trigger={energy:?} trelis_trigger={trigger:?} frames={}", if vp { "on" } else { "off" }, levels.len());
+    let mut run = 0;
+    let energy = play
+        .iter()
+        .position(|x| {
+            run = if *x > threshold { run + 1 } else { 0 };
+            run >= 5
+        })
+        .map(|i| i as f64 * 0.02);
+    println!("vpio_{} ambient_floor={floor:.5} echo_rms={echo:.5} threshold={threshold:.5} energy_trigger={energy:?} trelis_trigger={trigger:?} frames={}", if vp { "on" } else { "off" }, play.len());
     let _ = ws.close(None);
     Ok(echo)
 }
 pub fn run(url: &str) -> Result<(), Box<dyn Error>> {
+    let output = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "set v to get volume settings",
+            "-e",
+            "return (output volume of v as text) & \",\" & (output muted of v as text)",
+        ])
+        .output()?;
+    if !output.status.success() {
+        return Err("Cannot determine output volume; refusing acoustic AEC check".into());
+    }
+    let settings = String::from_utf8(output.stdout)?;
+    let (volume, muted) = settings
+        .trim()
+        .split_once(',')
+        .ok_or("Cannot parse output volume; refusing acoustic AEC check")?;
+    let volume: u8 = volume
+        .trim()
+        .parse()
+        .map_err(|_| "Cannot parse output volume; refusing acoustic AEC check")?;
+    if volume == 0 || muted.trim() != "false" {
+        return Err("AEC check requires audible output; output volume is zero or muted. Refusing to play audio; no settings were changed.".into());
+    }
     let (rate, mut playback) = wav(REFERENCE)?;
     playback.truncate(rate as usize * 5);
     println!(

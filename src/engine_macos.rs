@@ -30,6 +30,10 @@ pub struct Engine {
     capture: bool,
     pending: Arc<AtomicUsize>,
     frames: Option<Receiver<[f32; 320]>>,
+    raw: Option<Receiver<Vec<f32>>>,
+    captured: Arc<AtomicUsize>,
+    raw_dropped: Arc<AtomicUsize>,
+    input_channels: u32,
 }
 
 impl Engine {
@@ -55,6 +59,8 @@ impl Engine {
             }
             let input_format = input.outputFormatForBus(0);
             let input_rate = input_format.sampleRate().round() as u32;
+            let input_channels = input_format.channelCount();
+            eprintln!("audio engine: voice_processing={} input={} Hz/{} channels output_node={:p} engine={:p} reply and earcon connected to this engine's main mixer", input.isVoiceProcessingEnabled(), input_rate, input_channels, &*output, &*engine);
             if input_rate == 0 {
                 return Err("no input sample rate".into());
             }
@@ -70,6 +76,11 @@ impl Engine {
             engine.attachNode(&earcon);
             engine.connect_to_format(&reply, &mixer, Some(&reply_format));
             engine.connect_to_format(&earcon, &mixer, Some(&earcon_format));
+            let captured = Arc::new(AtomicUsize::new(0));
+            let raw_dropped = Arc::new(AtomicUsize::new(0));
+            let (raw_tx, raw_rx) = mpsc::sync_channel::<Vec<f32>>(512);
+            let tap_captured = Arc::clone(&captured);
+            let tap_dropped = Arc::clone(&raw_dropped);
             let frames = if capture {
                 let (chunks_tx, chunks_rx) = mpsc::sync_channel::<Vec<f32>>(32);
                 let (frames_tx, frames_rx) = mpsc::sync_channel(100);
@@ -90,6 +101,10 @@ impl Engine {
                         let channels = buffer.floatChannelData();
                         if !channels.is_null() && n > 0 {
                             let data = std::slice::from_raw_parts((*channels).as_ptr(), n);
+                            tap_captured.fetch_add(n, Ordering::SeqCst);
+                            if raw_tx.try_send(data.to_vec()).is_err() {
+                                tap_dropped.fetch_add(1, Ordering::SeqCst);
+                            }
                             let _ = chunks_tx.try_send(data.to_vec());
                         }
                     },
@@ -122,16 +137,42 @@ impl Engine {
                 capture,
                 pending: Arc::new(AtomicUsize::new(0)),
                 frames,
+                raw: if capture { Some(raw_rx) } else { None },
+                captured,
+                raw_dropped,
+                input_channels,
             })
         }
     }
     pub fn input_rate(&self) -> u32 {
         self.input_rate
     }
+    pub fn input_channels(&self) -> u32 {
+        self.input_channels
+    }
+    pub fn voice_processing_enabled(&self) -> bool {
+        unsafe { self.input.isVoiceProcessingEnabled() }
+    }
+    pub fn captured_samples(&self) -> usize {
+        self.captured.load(Ordering::SeqCst)
+    }
+    pub fn raw_dropped(&self) -> usize {
+        self.raw_dropped.load(Ordering::SeqCst)
+    }
+    pub fn take_raw_chunks(&mut self) -> Option<Receiver<Vec<f32>>> {
+        self.raw.take()
+    }
     pub fn take_frames(&mut self) -> Option<Receiver<[f32; 320]>> {
         self.frames.take()
     }
     pub fn play_reply(&mut self, pcm16: &[i16]) -> Result<(), String> {
+        self.play_reply_with_delay(pcm16, 0.055)
+    }
+    /// Immediate playback, for matching the reference AEC measurement.
+    pub fn play_reply_immediate(&mut self, pcm16: &[i16]) -> Result<(), String> {
+        self.play_reply_with_delay(pcm16, 0.0)
+    }
+    fn play_reply_with_delay(&mut self, pcm16: &[i16], delay: f64) -> Result<(), String> {
         if pcm16.is_empty() {
             return Ok(());
         }
@@ -155,10 +196,14 @@ impl Engine {
                     RcBlock::as_ptr(&done),
                 );
             if start {
-                let now = mach_absolute_time();
-                let at =
-                    AVAudioTime::timeWithHostTime(now + AVAudioTime::hostTimeForSeconds(0.055));
-                self.reply.playAtTime(Some(&at));
+                if delay == 0.0 {
+                    self.reply.play();
+                } else {
+                    let now = mach_absolute_time();
+                    let at =
+                        AVAudioTime::timeWithHostTime(now + AVAudioTime::hostTimeForSeconds(delay));
+                    self.reply.playAtTime(Some(&at));
+                }
             }
         }
         Ok(())
