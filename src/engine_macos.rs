@@ -34,6 +34,10 @@ pub struct Engine {
     captured: Arc<AtomicUsize>,
     raw_dropped: Arc<AtomicUsize>,
     input_channels: u32,
+    rate_out: u32,
+    total_played: usize,
+    run_sample: usize,
+    run_completed: Arc<AtomicUsize>,
 }
 
 impl Engine {
@@ -140,6 +144,10 @@ impl Engine {
                 captured,
                 raw_dropped,
                 input_channels,
+                rate_out,
+                total_played: 0,
+                run_sample: 0,
+                run_completed: Arc::new(AtomicUsize::new(0)),
             })
         }
     }
@@ -180,13 +188,21 @@ impl Engine {
             let buffer = pcm_buffer(&self.reply_format, &samples)?;
             let start = self.pending.load(Ordering::SeqCst) == 0;
             if start {
+                self.total_played += self.current_run_played();
+                self.run_sample = 0;
+                self.run_completed = Arc::new(AtomicUsize::new(0));
                 self.reply.stop();
             }
             let pending = Arc::clone(&self.pending);
             pending.fetch_add(1, Ordering::SeqCst);
-            let done = RcBlock::new(move |_: AVAudioPlayerNodeCompletionCallbackType| {
+            let completed = Arc::clone(&self.run_completed);
+            let frames = samples.len();
+            let done = RcBlock::new(move |kind: AVAudioPlayerNodeCompletionCallbackType| {
                 let _ =
                     pending.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+                if kind == AVAudioPlayerNodeCompletionCallbackType::DataPlayedBack {
+                    completed.fetch_add(frames, Ordering::SeqCst);
+                }
             });
             self.reply
                 .scheduleBuffer_completionCallbackType_completionHandler(
@@ -207,7 +223,37 @@ impl Engine {
         }
         Ok(())
     }
+    fn current_run_played(&self) -> usize {
+        let rendered = unsafe {
+            self.reply
+                .lastRenderTime()
+                .and_then(|node| self.reply.playerTimeForNodeTime(&node))
+                .map(|time| time.sampleTime().max(0) as usize)
+                .unwrap_or(0)
+        };
+        rendered
+            .max(self.run_sample)
+            .max(self.run_completed.load(Ordering::SeqCst))
+    }
+    /// Samples of the current turn's reply that have actually been played.
+    pub fn played_samples(&mut self) -> u64 {
+        let current = self.current_run_played();
+        self.run_sample = current;
+        (self.total_played + current) as u64
+    }
+    pub fn played_ms(&mut self) -> u64 {
+        self.played_samples() * 1000 / self.rate_out.max(1) as u64
+    }
+    /// Start accounting for a new turn's reply playback.
+    pub fn begin_reply(&mut self) {
+        self.total_played = 0;
+        self.run_sample = 0;
+        self.run_completed = Arc::new(AtomicUsize::new(0));
+    }
     pub fn stop_reply(&mut self) {
+        self.total_played += self.current_run_played();
+        self.run_sample = 0;
+        self.run_completed = Arc::new(AtomicUsize::new(0));
         unsafe {
             self.reply.stop();
         }

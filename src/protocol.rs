@@ -35,14 +35,28 @@ pub enum ServerMessage {
     Cancelled {
         turn: u32,
     },
+    Late {
+        turn: u32,
+    },
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Control {
-    Cancel { turn: u32 },
-    PlaybackStopped { turn: u32 },
-    Heard { turn: u32 },
+    Cancel {
+        turn: u32,
+    },
+    PlaybackStopped {
+        turn: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        played_ms: Option<u64>,
+    },
+    Heard {
+        turn: u32,
+    },
+    LateDeclined {
+        turn: u32,
+    },
 }
 
 /// Encode a 0.1–16 second 16 kHz float32 turn. Turn zero and tagged IDs are reserved.
@@ -107,8 +121,28 @@ mod tests {
     #[test]
     fn json_wire_format() {
         assert_eq!(
-            serde_json::to_string(&Control::PlaybackStopped { turn: 3 }).unwrap(),
+            serde_json::to_string(&Control::PlaybackStopped {
+                turn: 3,
+                played_ms: Some(1250)
+            })
+            .unwrap(),
+            r#"{"type":"playback_stopped","turn":3,"played_ms":1250}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Control::PlaybackStopped {
+                turn: 3,
+                played_ms: None
+            })
+            .unwrap(),
             r#"{"type":"playback_stopped","turn":3}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Control::LateDeclined { turn: 4 }).unwrap(),
+            r#"{"type":"late_declined","turn":4}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerMessage>(r#"{"type":"late","turn":4}"#).unwrap(),
+            ServerMessage::Late { turn: 4 }
         );
         assert_eq!(
             serde_json::from_str::<ServerMessage>(r#"{"type":"ready","rate":24000,"trelis":true}"#)

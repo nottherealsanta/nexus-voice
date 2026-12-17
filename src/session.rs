@@ -8,6 +8,7 @@ use crate::{
     turn::{Action, Frame, TurnDetector},
 };
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::mpsc::{self, Receiver, Sender},
     thread::{self, JoinHandle},
@@ -100,6 +101,9 @@ impl VoiceHandle {
         let _ = self.tx.send(Command::Volume(volume.clamp(0.0, 1.0)));
     }
 }
+fn can_accept_late(previously_sent: bool, idle: bool) -> bool {
+    previously_sent && idle
+}
 impl Drop for VoiceHandle {
     fn drop(&mut self) {
         self.stop();
@@ -191,6 +195,7 @@ fn run(
     let mut sequence = 0u32;
     let mut done = false;
     let mut had_audio = false;
+    let mut sent_turns = HashSet::new();
     let mut muted = false;
     let mut playback_until = Instant::now();
     let mut playback_from = Instant::now();
@@ -267,10 +272,18 @@ fn run(
                 Action::CaptureStarted { .. } => (),
                 Action::Interrupt => {
                     if let Some(turn) = active.take() {
+                        let played_ms = had_audio.then(|| engine.played_ms());
                         engine.stop_reply();
                         playback_until = Instant::now() - Duration::from_secs(1);
                         ws.control(Control::Cancel { turn })?;
+                        if let Some(played_ms) = played_ms {
+                            ws.control(Control::PlaybackStopped {
+                                turn,
+                                played_ms: Some(played_ms),
+                            })?;
+                        }
                         thinking = false;
+                        had_audio = false;
                     }
                 }
                 Action::BargeFrame(frame) => {
@@ -280,7 +293,11 @@ fn run(
                 }
                 Action::PlaybackStopped => {
                     if let Some(turn) = active {
-                        ws.control(Control::PlaybackStopped { turn })?;
+                        let played_ms = engine.played_ms();
+                        ws.control(Control::PlaybackStopped {
+                            turn,
+                            played_ms: Some(played_ms),
+                        })?;
                     }
                 }
                 Action::Fallback => emit(VoiceEvent::Fallback, &mut log),
@@ -294,8 +311,19 @@ fn run(
                     });
                 }
                 Action::Send(samples) => {
+                    if let Some(turn) = active.take() {
+                        if had_audio {
+                            let played_ms = engine.played_ms();
+                            ws.control(Control::PlaybackStopped {
+                                turn,
+                                played_ms: Some(played_ms),
+                            })?;
+                            engine.stop_reply();
+                        }
+                    }
                     sequence += 1;
                     active = Some(sequence);
+                    sent_turns.insert(sequence);
                     done = false;
                     had_audio = false;
                     playback_until = Instant::now() - Duration::from_secs(1);
@@ -324,6 +352,9 @@ fn run(
                 }
                 if !had_audio {
                     reply_from = start;
+                    if active.is_some() && !engine.reply_playing() {
+                        engine.begin_reply();
+                    }
                 }
                 playback_until =
                     start + Duration::from_secs_f64(samples.len() as f64 / ws.rate as f64);
@@ -350,21 +381,43 @@ fn run(
                     emit(VoiceEvent::Done, &mut log);
                 }
                 ServerMessage::Barge { turn, reason } if active == Some(turn) => {
+                    if had_audio {
+                        let played_ms = engine.played_ms();
+                        ws.control(Control::PlaybackStopped {
+                            turn,
+                            played_ms: Some(played_ms),
+                        })?;
+                    }
                     engine.stop_reply();
                     playback_until = Instant::now() - Duration::from_secs(1);
                     active = None;
+                    had_audio = false;
                     thinking = false;
                     detector.server_barge();
                     sound.play(&engine, Earcon::Interrupted)?;
                     emit(VoiceEvent::Barge { reason }, &mut log);
                 }
+                ServerMessage::Late { turn } => {
+                    let idle = active.is_none() && !engine.reply_playing() && !detector.capturing();
+                    if can_accept_late(sent_turns.contains(&turn), idle) {
+                        active = Some(turn);
+                        done = false;
+                        had_audio = false;
+                        thinking = false;
+                        playback_until = Instant::now() - Duration::from_secs(1);
+                    } else if sent_turns.contains(&turn) {
+                        ws.control(Control::LateDeclined { turn })?;
+                    }
+                }
                 ServerMessage::Cancelled { turn } if active == Some(turn) => {
                     active = None;
+                    had_audio = false;
                     thinking = false;
                     emit(VoiceEvent::Cancelled, &mut log);
                 }
                 ServerMessage::Error { text, turn } if active == Some(turn) => {
                     active = None;
+                    had_audio = false;
                     thinking = false;
                     sound.play(&engine, Earcon::Error)?;
                     emit(VoiceEvent::Error(text), &mut log);
@@ -446,5 +499,13 @@ mod grace_tests {
             .iter()
             .any(|a| matches!(a, Action::Interrupt)));
         assert!(!in_barge_grace(now, play_from, true, true, 0));
+    }
+
+    #[test]
+    fn late_is_only_accepted_when_idle_and_previously_sent() {
+        assert!(can_accept_late(true, true));
+        assert!(!can_accept_late(true, false));
+        assert!(!can_accept_late(false, true));
+        assert!(!can_accept_late(false, false));
     }
 }

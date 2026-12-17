@@ -61,6 +61,9 @@ impl TurnDetector {
         self.barge_armed = false;
         self.begin();
     }
+    pub fn capturing(&self) -> bool {
+        self.capture.is_some()
+    }
     fn audio(&self) -> Vec<f32> {
         let capture = self.capture.as_ref().unwrap();
         let end = capture
