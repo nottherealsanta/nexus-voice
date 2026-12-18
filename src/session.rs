@@ -69,6 +69,7 @@ pub enum VoiceEvent {
     Heard { turn: u32 },
     Barge { reason: String },
     MicLevel { rms: f32, capturing: bool },
+    SpeechLevel { rms: f32 },
     Cancelled,
     Error(String),
     Closed,
@@ -122,6 +123,38 @@ impl MicLevelMeter {
             rms: 0.0,
             capturing: false,
         }
+    }
+}
+
+pub struct SpeechLevelMeter {
+    last: Option<Instant>,
+}
+
+impl Default for SpeechLevelMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpeechLevelMeter {
+    pub fn new() -> Self {
+        Self { last: None }
+    }
+    pub fn tick(&mut self, now: Instant, rms: f32) -> Option<VoiceEvent> {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < MIC_LEVEL_INTERVAL)
+        {
+            return None;
+        }
+        self.last = Some(now);
+        Some(VoiceEvent::SpeechLevel { rms })
+    }
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+    pub fn stop(&self) -> VoiceEvent {
+        VoiceEvent::SpeechLevel { rms: 0.0 }
     }
 }
 
@@ -227,7 +260,30 @@ fn run(
     commands: Receiver<Command>,
     events: &Sender<VoiceEvent>,
 ) -> Result<(), String> {
+    let started = Instant::now();
+    let mut log = Vec::new();
     let sampler = Sampler::start(config.server_pid);
+    let result = run_session(&config, commands, events, &mut log, started);
+    let summary = sampler.finish();
+    let _ = events.send(VoiceEvent::Metrics(summary.clone()));
+    let _ = std::fs::create_dir_all(&config.session_dir);
+    let _ = std::fs::write(
+        config.session_dir.join("metrics.json"),
+        serde_json::to_vec_pretty(
+            &serde_json::json!({"duration_s":started.elapsed().as_secs_f64(),"events":log,"resources":summary}),
+        )
+        .unwrap_or_default(),
+    );
+    result
+}
+
+fn run_session(
+    config: &VoiceConfig,
+    commands: Receiver<Command>,
+    events: &Sender<VoiceEvent>,
+    log: &mut Vec<serde_json::Value>,
+    started: Instant,
+) -> Result<(), String> {
     let mut ws = Client::connect(&config.url, &config.headers)?;
     ws.set_read_timeout(Some(Duration::from_millis(5)))
         .map_err(|e| e.to_string())?;
@@ -258,14 +314,13 @@ fn run(
     let mut reply_from = Instant::now();
     let mut thinking = false;
     let mut tick = Instant::now();
-    let started = Instant::now();
     let mut meter = MicLevelMeter::new();
-    let mut log = Vec::new();
+    let mut speech_meter = SpeechLevelMeter::new();
     let emit = |event: VoiceEvent, log: &mut Vec<serde_json::Value>| {
         log.push(serde_json::json!({"seconds":started.elapsed().as_secs_f64(),"event":format!("{event:?}")}));
         let _ = events.send(event);
     };
-    emit(VoiceEvent::Listening, &mut log);
+    emit(VoiceEvent::Listening, log);
     let mut stop = false;
     while !stop {
         while let Ok(cmd) = commands.try_recv() {
@@ -285,7 +340,7 @@ fn run(
         let mut actions = Vec::new();
         while let Ok((id, result)) = check_rx.try_recv() {
             if let Ok(finished) = result {
-                emit(VoiceEvent::TurnCheck { finished }, &mut log);
+                emit(VoiceEvent::TurnCheck { finished }, log);
                 actions.extend(detector.check_result(id, finished));
             }
         }
@@ -324,6 +379,14 @@ fn run(
                 let _ = events.send(level);
             }
         }
+        let speech_rms = if engine.reply_playing() {
+            engine.speech_level()
+        } else {
+            0.0
+        };
+        if let Some(level) = speech_meter.tick(Instant::now(), speech_rms) {
+            let _ = events.send(level);
+        }
         for action in actions {
             match action {
                 Action::Calibrated => {
@@ -344,7 +407,9 @@ fn run(
                         }
                         thinking = false;
                         had_audio = false;
-                        emit(barge_event("energy"), &mut log);
+                        speech_meter.reset();
+                        let _ = events.send(speech_meter.stop());
+                        emit(barge_event("energy"), log);
                     }
                 }
                 Action::BargeFrame(frame) => {
@@ -361,7 +426,7 @@ fn run(
                         })?;
                     }
                 }
-                Action::Fallback => emit(VoiceEvent::Fallback, &mut log),
+                Action::Fallback => emit(VoiceEvent::Fallback, log),
                 Action::Check { id, samples, trailing_ms } => {
                     let url = config.turn_check_url.clone();
                     let headers = config.headers.clone();
@@ -380,6 +445,8 @@ fn run(
                                 played_ms: Some(played_ms),
                             })?;
                             engine.stop_reply();
+                            speech_meter.reset();
+                            let _ = events.send(speech_meter.stop());
                         }
                     }
                     sequence += 1;
@@ -390,8 +457,8 @@ fn run(
                     playback_until = Instant::now() - Duration::from_secs(1);
                     save_wav(&config.session_dir, sequence, &samples)?;
                     ws.send_turn(sequence, &samples)?;
-                    emit(VoiceEvent::TurnSent { turn: sequence }, &mut log);
-                    emit(VoiceEvent::Thinking, &mut log);
+                    emit(VoiceEvent::TurnSent { turn: sequence }, log);
+                    emit(VoiceEvent::Thinking, log);
                     thinking = true;
                     sound.play(&engine, Earcon::Pop)?;
                     tick = Instant::now() + Duration::from_millis(800);
@@ -421,17 +488,17 @@ fn run(
                     start + Duration::from_secs_f64(samples.len() as f64 / ws.rate as f64);
                 engine.play_reply(&samples)?;
                 if !had_audio {
-                    emit(VoiceEvent::Speaking, &mut log);
+                    emit(VoiceEvent::Speaking, log);
                 }
                 had_audio = true;
                 thinking = false;
             }
             Some(Incoming::Json(msg)) => match msg {
                 ServerMessage::Text { text, turn } if active == Some(turn) => {
-                    emit(VoiceEvent::AssistantText { text }, &mut log)
+                    emit(VoiceEvent::AssistantText { text }, log)
                 }
                 ServerMessage::Tool { name, text, turn } if active == Some(turn) => {
-                    emit(VoiceEvent::Tool { name, text }, &mut log);
+                    emit(VoiceEvent::Tool { name, text }, log);
                     sound.play(&engine, Earcon::Tool)?;
                     thinking = true;
                     tick = Instant::now() + Duration::from_millis(800);
@@ -439,7 +506,7 @@ fn run(
                 ServerMessage::Done { turn, .. } if active == Some(turn) => {
                     done = true;
                     thinking = false;
-                    emit(VoiceEvent::Done, &mut log);
+                    emit(VoiceEvent::Done, log);
                 }
                 ServerMessage::Barge { turn, reason } if active == Some(turn) => {
                     if had_audio {
@@ -450,13 +517,15 @@ fn run(
                         })?;
                     }
                     engine.stop_reply();
+                    speech_meter.reset();
+                    let _ = events.send(speech_meter.stop());
                     playback_until = Instant::now() - Duration::from_secs(1);
                     active = None;
                     had_audio = false;
                     thinking = false;
                     detector.server_barge();
                     sound.play(&engine, Earcon::Interrupted)?;
-                    emit(barge_event(&reason), &mut log);
+                    emit(barge_event(&reason), log);
                 }
                 ServerMessage::Late { turn } => {
                     let idle = active.is_none() && !engine.reply_playing() && !detector.capturing();
@@ -474,14 +543,16 @@ fn run(
                     active = None;
                     had_audio = false;
                     thinking = false;
-                    emit(VoiceEvent::Cancelled, &mut log);
+                    emit(VoiceEvent::Cancelled, log);
                 }
-                ServerMessage::Error { text, turn } if active == Some(turn) => {
-                    active = None;
-                    had_audio = false;
-                    thinking = false;
-                    sound.play(&engine, Earcon::Error)?;
-                    emit(VoiceEvent::Error(text), &mut log);
+                ServerMessage::Error { text, turn } => {
+                    if active == Some(turn) {
+                        active = None;
+                        had_audio = false;
+                        thinking = false;
+                        sound.play(&engine, Earcon::Error)?;
+                    }
+                    emit(VoiceEvent::Error(text), log);
                 }
                 _ => (),
             },
@@ -492,30 +563,20 @@ fn run(
             if let Some(turn) = active.take() {
                 if had_audio {
                     ws.control(Control::Heard { turn })?;
-                    emit(VoiceEvent::Heard { turn }, &mut log);
+                    emit(VoiceEvent::Heard { turn }, log);
                 }
                 sound.play(&engine, Earcon::Ready)?;
-                emit(VoiceEvent::Listening, &mut log);
+                emit(VoiceEvent::Listening, log);
             }
             done = false;
         }
     }
     let _ = events.send(meter.stop());
+    let _ = events.send(speech_meter.stop());
     sound.play(&engine, Earcon::Goodbye)?;
     if sound.enabled {
         thread::sleep(sound.until.saturating_duration_since(Instant::now()));
     }
-    let summary = sampler.finish();
-    let _ = events.send(VoiceEvent::Metrics(summary.clone()));
-    std::fs::create_dir_all(&config.session_dir).map_err(|e| e.to_string())?;
-    std::fs::write(
-        config.session_dir.join("metrics.json"),
-        serde_json::to_vec_pretty(
-            &serde_json::json!({"duration_s":started.elapsed().as_secs_f64(),"events":log,"resources":summary}),
-        )
-        .map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -611,6 +672,64 @@ mod grace_tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn speech_level_is_throttled_to_about_25_hz_and_zero_on_stop() {
+        let start = Instant::now();
+        let mut meter = SpeechLevelMeter::new();
+        match meter.tick(start, 0.2).expect("first speech level") {
+            VoiceEvent::SpeechLevel { rms } => assert!((rms - 0.2).abs() < 1e-6),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(meter.tick(start + Duration::from_millis(39), 0.3).is_none());
+        assert!(meter.tick(start + Duration::from_millis(40), 0.3).is_some());
+        meter.reset();
+        assert!(meter.tick(start + Duration::from_millis(41), 0.3).is_some());
+        match meter.stop() {
+            VoiceEvent::SpeechLevel { rms } => assert_eq!(rms, 0.0),
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn transport_error_still_writes_metrics_and_closes() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-voice-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let config = VoiceConfig {
+            url: "ws://127.0.0.1:1/voice".into(),
+            session_dir: dir.clone(),
+            ..VoiceConfig::default()
+        };
+        let (_handle, rx) = VoiceSession::start(config);
+        let mut saw_error = false;
+        let mut saw_closed = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(VoiceEvent::Error(_)) => saw_error = true,
+                Ok(VoiceEvent::Closed) => {
+                    saw_closed = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(saw_error, "transport failure reports Error");
+        assert!(saw_closed, "session always ends with Closed");
+        let metrics = dir.join("metrics.json");
+        assert!(metrics.is_file(), "metrics.json written on transport failure");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&metrics).unwrap()).unwrap();
+        assert!(parsed["events"].is_array());
+        assert!(parsed["resources"].is_object());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

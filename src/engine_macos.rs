@@ -74,6 +74,29 @@ pub struct Engine {
     run_completed: Arc<AtomicUsize>,
     reply_gain_db: f32,
     limiter_gain: f32,
+    speech_frames: Vec<f32>,
+    speech_frame_len: usize,
+    speech_partial_sum: f64,
+    speech_partial_len: usize,
+}
+
+fn push_envelope(
+    samples: &[f32],
+    frame_len: usize,
+    partial_sum: &mut f64,
+    partial_len: &mut usize,
+    out: &mut Vec<f32>,
+) {
+    let frame_len = frame_len.max(1);
+    for sample in samples {
+        *partial_sum += (*sample as f64) * (*sample as f64);
+        *partial_len += 1;
+        if *partial_len >= frame_len {
+            out.push((*partial_sum / *partial_len as f64).sqrt() as f32);
+            *partial_sum = 0.0;
+            *partial_len = 0;
+        }
+    }
 }
 
 impl Engine {
@@ -192,6 +215,10 @@ impl Engine {
                 run_completed: Arc::new(AtomicUsize::new(0)),
                 reply_gain_db: reply_gain_db(),
                 limiter_gain: 1.0,
+                speech_frames: Vec::new(),
+                speech_frame_len: (rate_out / 50).max(1) as usize,
+                speech_partial_sum: 0.0,
+                speech_partial_len: 0,
             })
         }
     }
@@ -236,6 +263,13 @@ impl Engine {
             &mut gain_state,
         );
         self.limiter_gain = gain_state;
+        push_envelope(
+            &samples,
+            self.speech_frame_len,
+            &mut self.speech_partial_sum,
+            &mut self.speech_partial_len,
+            &mut self.speech_frames,
+        );
         unsafe {
             let buffer = pcm_buffer(&self.reply_format, &samples)?;
             let start = self.pending.load(Ordering::SeqCst) == 0;
@@ -296,14 +330,30 @@ impl Engine {
     pub fn played_ms(&mut self) -> u64 {
         self.played_samples() * 1000 / self.rate_out.max(1) as u64
     }
+    /// RMS of the reply audio at the current playback position, after gain/limiting.
+    pub fn speech_level(&mut self) -> f32 {
+        let played = self.played_samples() as usize;
+        if played == 0 || self.speech_frames.is_empty() {
+            return 0.0;
+        }
+        let frame = (played - 1) / self.speech_frame_len.max(1);
+        self.speech_frames.get(frame).copied().unwrap_or(0.0)
+    }
+    fn clear_speech_level(&mut self) {
+        self.speech_frames.clear();
+        self.speech_partial_sum = 0.0;
+        self.speech_partial_len = 0;
+    }
     /// Start accounting for a new turn's reply playback.
     pub fn begin_reply(&mut self) {
         self.total_played = 0;
         self.run_sample = 0;
         self.run_completed = Arc::new(AtomicUsize::new(0));
+        self.clear_speech_level();
     }
     pub fn stop_reply(&mut self) {
         self.limiter_gain = 1.0;
+        self.clear_speech_level();
         self.total_played += self.current_run_played();
         self.run_sample = 0;
         self.run_completed = Arc::new(AtomicUsize::new(0));
@@ -403,6 +453,33 @@ mod limiter_tests {
         let tail = samples.last().copied().unwrap();
         let expected = 0.05 * 10.0_f32.powf(9.0 / 20.0);
         assert!((tail - expected).abs() < 1e-3, "{tail} vs {expected}");
+    }
+
+    #[test]
+    fn speech_envelope_tracks_gained_frames() {
+        let mut samples = vec![0.1_f32; 960];
+        let mut state = 1.0;
+        limit_reply(&mut samples, 9.0, 24_000, &mut state);
+        let mut frames = Vec::new();
+        let (mut sum, mut len) = (0.0, 0);
+        push_envelope(&samples, 480, &mut sum, &mut len, &mut frames);
+        assert_eq!(frames.len(), 2);
+        let expected = 0.1 * 10.0_f32.powf(9.0 / 20.0);
+        for frame in frames {
+            assert!((frame - expected).abs() < 1e-4, "{frame} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn speech_envelope_later_frame_is_louder_and_carries_partials() {
+        let mut frames = Vec::new();
+        let (mut sum, mut len) = (0.0, 0);
+        push_envelope(&[0.05_f32; 240], 480, &mut sum, &mut len, &mut frames);
+        assert!(frames.is_empty());
+        push_envelope(&[0.2_f32; 720], 480, &mut sum, &mut len, &mut frames);
+        assert_eq!(frames.len(), 2);
+        assert!(frames[1] > frames[0]);
+        assert!((frames[0] - 0.2).abs() < 0.08, "{}", frames[0]);
     }
 
     #[test]
