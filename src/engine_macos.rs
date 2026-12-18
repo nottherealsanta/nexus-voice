@@ -4,6 +4,8 @@ use objc2::{rc::Retained, AllocAnyThread};
 use objc2_avf_audio::{
     AVAudioEngine, AVAudioFormat, AVAudioInputNode, AVAudioPCMBuffer, AVAudioPlayerNode,
     AVAudioPlayerNodeCompletionCallbackType, AVAudioTime,
+    AVAudioVoiceProcessingOtherAudioDuckingConfiguration,
+    AVAudioVoiceProcessingOtherAudioDuckingLevel,
 };
 use std::{
     ptr::NonNull,
@@ -17,6 +19,38 @@ use std::{
 
 extern "C" {
     fn mach_absolute_time() -> u64;
+}
+
+const DEFAULT_REPLY_GAIN_DB: f32 = 9.0;
+const LIMITER_CEILING: f32 = 0.98;
+const LIMITER_RELEASE_MS: f32 = 100.0;
+
+fn parse_reply_gain_db(raw: Option<&str>) -> f32 {
+    raw.and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(DEFAULT_REPLY_GAIN_DB)
+}
+
+fn reply_gain_db() -> f32 {
+    let raw = std::env::var("NEXUS_VOICE_REPLY_GAIN_DB").ok();
+    parse_reply_gain_db(raw.as_deref())
+}
+
+fn limit_reply(samples: &mut [f32], gain_db: f32, rate: u32, gain_state: &mut f32) {
+    let gain = 10.0_f32.powf(gain_db / 20.0);
+    let release = (-1.0_f32 / (LIMITER_RELEASE_MS / 1000.0 * rate.max(1) as f32)).exp();
+    for sample in samples {
+        let scaled = *sample * gain;
+        let magnitude = scaled.abs();
+        let needed = if magnitude > LIMITER_CEILING {
+            LIMITER_CEILING / magnitude
+        } else {
+            1.0
+        };
+        let released = 1.0 + (*gain_state - 1.0) * release;
+        *gain_state = released.min(needed);
+        *sample = (scaled * *gain_state).clamp(-LIMITER_CEILING, LIMITER_CEILING);
+    }
 }
 
 pub struct Engine {
@@ -38,6 +72,8 @@ pub struct Engine {
     total_played: usize,
     run_sample: usize,
     run_completed: Arc<AtomicUsize>,
+    reply_gain_db: f32,
+    limiter_gain: f32,
 }
 
 impl Engine {
@@ -60,6 +96,12 @@ impl Engine {
                 input
                     .setVoiceProcessingEnabled_error(true)
                     .map_err(|e| format!("voice processing: {e:?}"))?;
+                input.setVoiceProcessingOtherAudioDuckingConfiguration(
+                    AVAudioVoiceProcessingOtherAudioDuckingConfiguration {
+                        enableAdvancedDucking: false.into(),
+                        duckingLevel: AVAudioVoiceProcessingOtherAudioDuckingLevel::Min,
+                    },
+                );
             }
             let input_format = input.outputFormatForBus(0);
             let input_rate = input_format.sampleRate().round() as u32;
@@ -148,6 +190,8 @@ impl Engine {
                 total_played: 0,
                 run_sample: 0,
                 run_completed: Arc::new(AtomicUsize::new(0)),
+                reply_gain_db: reply_gain_db(),
+                limiter_gain: 1.0,
             })
         }
     }
@@ -183,7 +227,15 @@ impl Engine {
         if pcm16.is_empty() {
             return Ok(());
         }
-        let samples: Vec<f32> = pcm16.iter().map(|x| *x as f32 / 32768.0).collect();
+        let mut samples: Vec<f32> = pcm16.iter().map(|x| *x as f32 / 32768.0).collect();
+        let mut gain_state = self.limiter_gain;
+        limit_reply(
+            &mut samples,
+            self.reply_gain_db,
+            self.rate_out,
+            &mut gain_state,
+        );
+        self.limiter_gain = gain_state;
         unsafe {
             let buffer = pcm_buffer(&self.reply_format, &samples)?;
             let start = self.pending.load(Ordering::SeqCst) == 0;
@@ -251,6 +303,7 @@ impl Engine {
         self.run_completed = Arc::new(AtomicUsize::new(0));
     }
     pub fn stop_reply(&mut self) {
+        self.limiter_gain = 1.0;
         self.total_played += self.current_run_played();
         self.run_sample = 0;
         self.run_completed = Arc::new(AtomicUsize::new(0));
@@ -308,4 +361,56 @@ unsafe fn pcm_buffer(
     }
     std::ptr::copy_nonoverlapping(samples.as_ptr(), (*channels).as_ptr(), samples.len());
     Ok(buffer)
+}
+
+#[cfg(test)]
+mod limiter_tests {
+    use super::*;
+
+    #[test]
+    fn quiet_input_gains_about_nine_db() {
+        let mut samples = vec![0.1_f32; 1000];
+        let mut state = 1.0;
+        limit_reply(&mut samples, parse_reply_gain_db(None), 24_000, &mut state);
+        let expected = 0.1 * 10.0_f32.powf(DEFAULT_REPLY_GAIN_DB / 20.0);
+        for sample in &samples {
+            assert!((*sample - expected).abs() < 1e-5, "{sample} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn limiter_never_exceeds_ceiling() {
+        let input: Vec<f32> = (0..24_000)
+            .map(|i| match i % 50 {
+                0..=9 => 0.95_f32,
+                10..=19 => -0.99_f32,
+                _ => 0.2_f32,
+            })
+            .collect();
+        let mut samples = input;
+        let mut state = 1.0;
+        limit_reply(&mut samples, 9.0, 24_000, &mut state);
+        assert!(samples.iter().all(|sample| sample.abs() <= LIMITER_CEILING + 1e-6));
+        assert!(samples.iter().any(|sample| sample.abs() > 0.9));
+    }
+
+    #[test]
+    fn limiter_releases_after_peak() {
+        let mut samples = vec![0.95_f32, 0.95_f32];
+        samples.extend(std::iter::repeat_n(0.05_f32, 24_000));
+        let mut state = 1.0;
+        limit_reply(&mut samples, 9.0, 24_000, &mut state);
+        let tail = samples.last().copied().unwrap();
+        let expected = 0.05 * 10.0_f32.powf(9.0 / 20.0);
+        assert!((tail - expected).abs() < 1e-3, "{tail} vs {expected}");
+    }
+
+    #[test]
+    fn reply_gain_env_parsing() {
+        assert_eq!(parse_reply_gain_db(None), DEFAULT_REPLY_GAIN_DB);
+        assert_eq!(parse_reply_gain_db(Some(" 12 ")), 12.0);
+        assert_eq!(parse_reply_gain_db(Some("0")), 0.0);
+        assert_eq!(parse_reply_gain_db(Some("bad")), DEFAULT_REPLY_GAIN_DB);
+        assert_eq!(parse_reply_gain_db(Some("-3")), DEFAULT_REPLY_GAIN_DB);
+    }
 }

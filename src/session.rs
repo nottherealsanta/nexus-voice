@@ -484,6 +484,10 @@ mod grace_tests {
         assert!(in_barge_grace(start, play_from, true, true, grace_ms));
         let now = play_from + Duration::from_millis(600);
         assert!(!in_barge_grace(now, play_from, true, true, grace_ms));
+        assert!(!trelis
+            .frame([0.2; 320], true, true, true, true, false)
+            .iter()
+            .any(|a| matches!(a, Action::BargeFrame(_))));
         assert!(trelis
             .frame([0.2; 320], true, true, true, true, false)
             .iter()

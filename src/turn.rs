@@ -8,6 +8,9 @@ const FRAME_MS: u64 = 20;
 const FALLBACK: usize = 125;
 const MAX_CAPTURE: usize = 750;
 const MAX_PAUSE: usize = 60;
+const DEFAULT_BARGE_RMS: f64 = 0.06;
+const ECHO_FLOOR_ALPHA: f64 = 0.02;
+const ECHO_GATE_FRAMES: usize = 2;
 
 pub type Frame = [f32; FRAME_SAMPLES];
 #[derive(Debug, PartialEq)]
@@ -22,7 +25,6 @@ pub enum Action {
     Send(Vec<f32>),
 }
 
-#[derive(Default)]
 pub struct TurnDetector {
     noise: VecDeque<f64>,
     floor: Option<f64>,
@@ -37,11 +39,80 @@ pub struct TurnDetector {
     pause: u64,
     capture_id: u64,
     barge_armed: bool,
+    barge_floor: f64,
+    barge_bypass: bool,
+    echo_floor: f64,
+    barge_pending: Vec<Frame>,
+    barge_confirmed: bool,
+}
+
+fn env_barge_floor() -> f64 {
+    std::env::var("NEXUS_VOICE_BARGE_RMS")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(DEFAULT_BARGE_RMS)
+}
+
+fn env_headphones() -> bool {
+    std::env::var("NEXUS_LIVE_HEADPHONES").map(|value| value == "1").unwrap_or(false)
+}
+
+impl Default for TurnDetector {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TurnDetector {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_echo_gate(env_barge_floor(), env_headphones())
+    }
+    pub fn with_echo_gate(barge_floor: f64, barge_bypass: bool) -> Self {
+        Self {
+            noise: VecDeque::new(),
+            floor: None,
+            noise_tick: 0,
+            calibrated: false,
+            recent: VecDeque::new(),
+            capture: None,
+            voiced: 0,
+            trailing: 0,
+            buffered: 0,
+            loud_run: 0,
+            pause: 0,
+            capture_id: 0,
+            barge_armed: false,
+            barge_floor,
+            barge_bypass,
+            echo_floor: 0.0,
+            barge_pending: Vec::new(),
+            barge_confirmed: false,
+        }
+    }
+    fn gate_barge_frame(&mut self, frame: Frame, rms: f64, out: &mut Vec<Action>) {
+        if self.barge_bypass {
+            out.push(Action::BargeFrame(Box::new(frame)));
+            return;
+        }
+        self.echo_floor += (rms - self.echo_floor) * ECHO_FLOOR_ALPHA;
+        let threshold = self.barge_floor.max(3.0 * self.echo_floor);
+        if rms > threshold {
+            if self.barge_confirmed {
+                out.push(Action::BargeFrame(Box::new(frame)));
+            } else {
+                self.barge_pending.push(frame);
+                if self.barge_pending.len() >= ECHO_GATE_FRAMES {
+                    self.barge_confirmed = true;
+                    for pending in self.barge_pending.drain(..) {
+                        out.push(Action::BargeFrame(Box::new(pending)));
+                    }
+                }
+            }
+        } else {
+            self.barge_confirmed = false;
+            self.barge_pending.clear();
+        }
     }
     fn reset_capture(&mut self) {
         self.capture = None;
@@ -61,6 +132,8 @@ impl TurnDetector {
     pub fn server_barge(&mut self) {
         self.voiced = 8;
         self.barge_armed = false;
+        self.barge_pending.clear();
+        self.barge_confirmed = false;
         self.begin();
     }
     pub fn capturing(&self) -> bool {
@@ -151,10 +224,14 @@ impl TurnDetector {
             if trelis {
                 if audible {
                     self.barge_armed = true;
-                    out.push(Action::BargeFrame(Box::new(frame)));
-                } else if self.barge_armed {
-                    self.barge_armed = false;
-                    out.push(Action::PlaybackStopped);
+                    self.gate_barge_frame(frame, rms, &mut out);
+                } else {
+                    self.barge_pending.clear();
+                    self.barge_confirmed = false;
+                    if self.barge_armed {
+                        self.barge_armed = false;
+                        out.push(Action::PlaybackStopped);
+                    }
                 }
                 if playing {
                     return out;
@@ -335,5 +412,63 @@ mod tests {
                 .frame([0.1; 320], false, false, false, false, true)
                 .is_empty());
         }
+    }
+    fn has_barge(actions: &[Action]) -> bool {
+        actions.iter().any(|a| matches!(a, Action::BargeFrame(_)))
+    }
+    #[test]
+    fn residual_echo_never_barges_during_playback() {
+        let mut d = TurnDetector::with_echo_gate(0.06, false);
+        for i in 0..300 {
+            let rms = [0.01, 0.02, 0.03, 0.04, 0.05][i % 5];
+            let actions = d.frame([rms as f32; 320], true, true, true, true, false);
+            assert!(!has_barge(&actions), "residual rms {rms} barged at frame {i}");
+        }
+    }
+    #[test]
+    fn user_speech_forwards_onset_after_two_frames() {
+        let mut d = TurnDetector::with_echo_gate(0.06, false);
+        for _ in 0..20 {
+            assert!(!has_barge(&d.frame([0.02; 320], true, true, true, true, false)));
+        }
+        let first = d.frame([0.12; 320], true, true, true, true, false);
+        assert!(!has_barge(&first));
+        let second = d.frame([0.12; 320], true, true, true, true, false);
+        let frames: Vec<_> = second
+            .iter()
+            .filter_map(|a| match a {
+                Action::BargeFrame(frame) => Some(frame.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames.len(), 2);
+        assert!(frames.iter().all(|frame| frame.iter().all(|x| *x == 0.12)));
+        let third = d.frame([0.12; 320], true, true, true, true, false);
+        assert_eq!(third.iter().filter(|a| matches!(a, Action::BargeFrame(_))).count(), 1);
+    }
+    #[test]
+    fn echo_gate_does_not_change_non_playback() {
+        let mut gated = TurnDetector::with_echo_gate(0.06, false);
+        let mut bypass = TurnDetector::with_echo_gate(0.06, true);
+        for _ in 0..20 {
+            let a = gated.frame([0.0; 320], false, false, false, true, false);
+            let b = bypass.frame([0.0; 320], false, false, false, true, false);
+            assert_eq!(format!("{a:?}"), format!("{b:?}"));
+        }
+        let mut saw_capture = false;
+        for _ in 0..3 {
+            let a = gated.frame([0.1; 320], false, false, false, true, false);
+            let b = bypass.frame([0.1; 320], false, false, false, true, false);
+            assert_eq!(format!("{a:?}"), format!("{b:?}"));
+            assert!(!has_barge(&a));
+            saw_capture |= a.iter().any(|x| matches!(x, Action::CaptureStarted { .. }));
+        }
+        assert!(saw_capture);
+    }
+    #[test]
+    fn headphones_bypass_echo_gate() {
+        let mut d = TurnDetector::with_echo_gate(0.06, true);
+        let actions = d.frame([0.01; 320], true, true, true, true, false);
+        assert!(has_barge(&actions));
     }
 }

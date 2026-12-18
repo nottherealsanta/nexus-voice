@@ -16,6 +16,12 @@ Capture uses a streaming windowed-sinc FIR resampler with filter history across 
 
 With user approval, barge detection is gated for the first 600 ms of a reply's audible playback (`VoiceConfig::barge_grace_ms`, default 600; 0 disables the grace). This applies to both Trelis frames and local energy-VAD interruptions and does not change the earcon guard. Live tests observed Trelis false-triggering on the model's first word in 2 of 4 silent replies, at roughly 0.9–1.3 seconds into the reply; AEC held after onset.
 
+## Playback gain and echo gate
+
+Replies are played through the VoiceProcessingIO output (the AEC reference), whose own output gain is reduced; replies therefore receive +9 dB make-up gain (`NEXUS_VOICE_REPLY_GAIN_DB` overrides the dB value) with a peak limiter at 0.98 and a 100 ms release. Earcons are not boosted. VPIO other-audio ducking is configured with advanced ducking off and level Min.
+
+While playback is audible (and its 120 ms tail), Trelis barge frames are dropped unless the mic frame RMS exceeds an adaptive threshold of `max(0.06, 3 x echo_floor)`, where `echo_floor` is a slow EMA of mic RMS during audible playback in the call. Two consecutive 20 ms frames above the threshold are required, then the buffered onset frames are forwarded. `NEXUS_VOICE_BARGE_RMS` overrides the 0.06 floor; `NEXUS_LIVE_HEADPHONES=1` bypasses the gate. Outside playback turn detection is unchanged.
+
 ## AEC check
 
 On macOS, `cargo run --example lfm_voice -- --aec-check ws://127.0.0.1:39781/voice` requires a running demo-mode LFM server with Trelis enabled and microphone permission. It currently uses `lfm3-playback.wav` and `test-question.wav` from `/Users/santosh.rajan/repos/duplex-eval`: the question arms the server's detector and the first five seconds of the reference playback fixture are played for both measurements. During playback the microphone is streamed as barge packets; a server barge ends that pass's detector stream, but measurement continues. RMS analysis uses capture-rate 20 ms frames, the reference's pre-playback and playback windows, and a 1.5 s settling period. Trelis runs remotely on streamed, resampled frames rather than locally on the recorded capture. Server replies are used only to arm the detector, not as the playback signal. The check refuses to run when system output is muted or zero, without changing settings. The two previous runs reported during development were made at system volume 0 and are invalid acoustic evidence. Acoustic verification is deferred until it can be run audibly.
