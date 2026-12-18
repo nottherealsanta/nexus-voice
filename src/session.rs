@@ -68,6 +68,7 @@ pub enum VoiceEvent {
     Done,
     Heard { turn: u32 },
     Barge { reason: String },
+    MicLevel { rms: f32, capturing: bool },
     Cancelled,
     Error(String),
     Closed,
@@ -75,6 +76,61 @@ pub enum VoiceEvent {
     Fallback,
     Metrics(MetricsSummary),
 }
+const MIC_LEVEL_INTERVAL: Duration = Duration::from_millis(40);
+
+pub struct MicLevelMeter {
+    last: Option<Instant>,
+}
+
+impl Default for MicLevelMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MicLevelMeter {
+    pub fn new() -> Self {
+        Self { last: None }
+    }
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        frame: &Frame,
+        muted: bool,
+        capturing: bool,
+    ) -> Option<VoiceEvent> {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < MIC_LEVEL_INTERVAL)
+        {
+            return None;
+        }
+        self.last = Some(now);
+        let rms = if muted {
+            0.0
+        } else {
+            (frame.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / frame.len() as f64).sqrt()
+                as f32
+        };
+        Some(VoiceEvent::MicLevel {
+            rms,
+            capturing: !muted && capturing,
+        })
+    }
+    pub fn stop(&self) -> VoiceEvent {
+        VoiceEvent::MicLevel {
+            rms: 0.0,
+            capturing: false,
+        }
+    }
+}
+
+fn barge_event(reason: &str) -> VoiceEvent {
+    VoiceEvent::Barge {
+        reason: reason.to_owned(),
+    }
+}
+
 enum Command {
     Stop,
     Mute(bool),
@@ -203,6 +259,7 @@ fn run(
     let mut thinking = false;
     let mut tick = Instant::now();
     let started = Instant::now();
+    let mut meter = MicLevelMeter::new();
     let mut log = Vec::new();
     let emit = |event: VoiceEvent, log: &mut Vec<serde_json::Value>| {
         log.push(serde_json::json!({"seconds":started.elapsed().as_secs_f64(),"event":format!("{event:?}")}));
@@ -263,6 +320,9 @@ fn run(
                     ));
                 }
             }
+            if let Some(level) = meter.tick(Instant::now(), &frame, muted, detector.capturing()) {
+                let _ = events.send(level);
+            }
         }
         for action in actions {
             match action {
@@ -284,6 +344,7 @@ fn run(
                         }
                         thinking = false;
                         had_audio = false;
+                        emit(barge_event("energy"), &mut log);
                     }
                 }
                 Action::BargeFrame(frame) => {
@@ -395,7 +456,7 @@ fn run(
                     thinking = false;
                     detector.server_barge();
                     sound.play(&engine, Earcon::Interrupted)?;
-                    emit(VoiceEvent::Barge { reason }, &mut log);
+                    emit(barge_event(&reason), &mut log);
                 }
                 ServerMessage::Late { turn } => {
                     let idle = active.is_none() && !engine.reply_playing() && !detector.capturing();
@@ -439,6 +500,7 @@ fn run(
             done = false;
         }
     }
+    let _ = events.send(meter.stop());
     sound.play(&engine, Earcon::Goodbye)?;
     if sound.enabled {
         thread::sleep(sound.until.saturating_duration_since(Instant::now()));
@@ -511,5 +573,51 @@ mod grace_tests {
         assert!(!can_accept_late(true, false));
         assert!(!can_accept_late(false, true));
         assert!(!can_accept_late(false, false));
+    }
+
+    #[test]
+    fn mic_level_is_throttled_to_about_25_hz_and_zero_when_muted() {
+        let start = Instant::now();
+        let frame = [0.1_f32; 320];
+        let mut meter = MicLevelMeter::new();
+        let first = meter.tick(start, &frame, false, true).expect("first level");
+        match first {
+            VoiceEvent::MicLevel { rms, capturing } => {
+                assert!((rms - 0.1).abs() < 1e-4, "{rms}");
+                assert!(capturing);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert!(meter
+            .tick(start + Duration::from_millis(39), &frame, false, true)
+            .is_none());
+        assert!(meter
+            .tick(start + Duration::from_millis(40), &frame, false, true)
+            .is_some());
+        let muted = meter
+            .tick(start + Duration::from_millis(80), &frame, true, true)
+            .expect("muted level");
+        match muted {
+            VoiceEvent::MicLevel { rms, capturing } => {
+                assert_eq!(rms, 0.0);
+                assert!(!capturing);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match meter.stop() {
+            VoiceEvent::MicLevel { rms, capturing } => {
+                assert_eq!(rms, 0.0);
+                assert!(!capturing);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn barge_events_carry_their_reason() {
+        match barge_event("energy") {
+            VoiceEvent::Barge { reason } => assert_eq!(reason, "energy"),
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

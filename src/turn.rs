@@ -6,13 +6,29 @@ const CHECK_AFTER: usize = 19;
 const LATE_CHECK_AFTER: usize = 60;
 const FRAME_MS: u64 = 20;
 const FALLBACK: usize = 125;
-const MAX_CAPTURE: usize = 750;
+const MAX_CAPTURE: usize = 45 * 50;
+const MAX_CAPTURE_LOOKBACK: usize = 100;
 const MAX_PAUSE: usize = 60;
 const DEFAULT_BARGE_RMS: f64 = 0.06;
 const ECHO_FLOOR_ALPHA: f64 = 0.02;
 const ECHO_GATE_FRAMES: usize = 2;
 
 pub type Frame = [f32; FRAME_SAMPLES];
+
+fn frame_rms(frame: &Frame) -> f64 {
+    (frame.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / FRAME_SAMPLES as f64).sqrt()
+}
+
+fn trailing_silence_cut(capture: &[Frame], threshold: f64) -> Option<usize> {
+    let start = capture.len().saturating_sub(MAX_CAPTURE_LOOKBACK);
+    let mut cut = None;
+    for (i, frame) in capture.iter().enumerate().skip(start) {
+        if frame_rms(frame) <= threshold {
+            cut = Some(i + 1);
+        }
+    }
+    cut
+}
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Calibrated,
@@ -184,8 +200,7 @@ impl TurnDetector {
             self.voiced = 0;
             return out;
         }
-        let rms =
-            (frame.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / FRAME_SAMPLES as f64).sqrt();
+        let rms = frame_rms(&frame);
         if !playing {
             self.noise.push_back(rms);
             if self.noise.len() > 60 {
@@ -251,6 +266,13 @@ impl TurnDetector {
         }
         if self.capture.as_ref().unwrap().len() >= MAX_CAPTURE {
             if self.voiced >= 7 {
+                let threshold = (if playing { 0.020_f64 } else { 0.012_f64 })
+                    .max(floor * 1.7)
+                    .max(floor + 0.004);
+                if let Some(cut) = trailing_silence_cut(self.capture.as_ref().unwrap(), threshold) {
+                    self.capture.as_mut().unwrap().truncate(cut);
+                    self.buffered = 0;
+                }
                 self.finish(&mut out);
             } else {
                 self.reset_capture();
@@ -470,5 +492,62 @@ mod tests {
         let mut d = TurnDetector::with_echo_gate(0.06, true);
         let actions = d.frame([0.01; 320], true, true, true, true, false);
         assert!(has_barge(&actions));
+    }
+    #[test]
+    fn capture_limit_is_45_seconds_and_cuts_at_trailing_silence() {
+        assert_eq!(MAX_CAPTURE, 45 * 50);
+        let loud = [0.1_f32; 320];
+        let quiet = [0.0_f32; 320];
+        let mut frames = vec![loud; 150];
+        for frame in &mut frames[120..130] {
+            *frame = quiet;
+        }
+        assert_eq!(trailing_silence_cut(&frames, 0.012), Some(130));
+        let mut trailing = vec![loud; 150];
+        trailing[140..150].fill(quiet);
+        assert_eq!(trailing_silence_cut(&trailing, 0.012), Some(150));
+        assert_eq!(trailing_silence_cut(&vec![loud; 150], 0.012), None);
+    }
+    #[test]
+    fn capture_cap_ends_at_last_silence_in_the_final_two_seconds() {
+        let loud = [0.1_f32; 320];
+        let quiet = [0.0_f32; 320];
+        let mut frames = vec![loud; MAX_CAPTURE];
+        for frame in &mut frames[MAX_CAPTURE - 80..MAX_CAPTURE - 60] {
+            *frame = quiet;
+        }
+        let mut d = TurnDetector::with_echo_gate(0.06, false);
+        d.noise = VecDeque::from(vec![0.0; 60]);
+        d.floor = Some(0.0);
+        d.calibrated = true;
+        d.capture = Some(frames);
+        d.voiced = 10;
+        let actions = d.frame(quiet, false, false, false, false, false);
+        let sent = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Send(samples) => Some(samples),
+                _ => None,
+            })
+            .expect("capture cap sends the turn");
+        assert_eq!(sent.len(), (MAX_CAPTURE - 60) * 320);
+    }
+    #[test]
+    fn capture_cap_without_silence_keeps_the_full_capture() {
+        let mut d = TurnDetector::with_echo_gate(0.06, false);
+        d.noise = VecDeque::from(vec![0.0; 60]);
+        d.floor = Some(0.0);
+        d.calibrated = true;
+        d.capture = Some(vec![[0.1_f32; 320]; MAX_CAPTURE]);
+        d.voiced = 10;
+        let actions = d.frame([0.1; 320], false, false, false, false, false);
+        let sent = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Send(samples) => Some(samples),
+                _ => None,
+            })
+            .expect("capture cap sends the turn");
+        assert_eq!(sent.len(), MAX_CAPTURE * 320);
     }
 }

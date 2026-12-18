@@ -4,7 +4,7 @@ Shared macOS voice session, automatic turn detection, audio engine and transport
 
 ## Public API
 
-On macOS, construct `session::VoiceConfig` with the WebSocket `url`, HTTP `turn_check_url`, extra `(name, value)` `headers`, `session_dir`, optional `server_pid`, optional 16 kHz mono `wav_samples`, `sounds`, and earcon `volume`. `VoiceSession::start(config)` returns `(VoiceHandle, Receiver<VoiceEvent>)`. The handle offers `mute`, `unmute`, `set_volume`, and blocking `stop`; dropping it also stops the session. Events include listening, turn sent, thinking, speaking, assistant text, tool, done, heard, barge, cancelled, errors, closure, turn checks, fallback and the final resource `Metrics` summary. `metrics.json` contains the duration, event log and resource summary/samples. GPU statistics describe the **whole device**, not only the server.
+On macOS, construct `session::VoiceConfig` with the WebSocket `url`, HTTP `turn_check_url`, extra `(name, value)` `headers`, `session_dir`, optional `server_pid`, optional 16 kHz mono `wav_samples`, `sounds`, and earcon `volume`. `VoiceSession::start(config)` returns `(VoiceHandle, Receiver<VoiceEvent>)`. The handle offers `mute`, `unmute`, `set_volume`, and blocking `stop`; dropping it also stops the session. Events include listening, turn sent, thinking, speaking, assistant text, tool, done, heard, barge, cancelled, errors, closure, turn checks, fallback and the final resource `Metrics` summary. `VoiceEvent::MicLevel { rms, capturing }` reports the microphone frame RMS (~25 Hz, 0 when muted, a final 0 on stop) directly on the events channel without entering the metrics log; `VoiceEvent::Barge { reason }` is emitted when a server or local energy barge is accepted (`reason` is the server's, or `energy` locally). `metrics.json` contains the duration, event log and resource summary/samples. GPU statistics describe the **whole device**, not only the server.
 
 For Core, pass the exact proxy URLs supplied by the caller and include `Authorization: Bearer <token>` in the headers for HTTP. Core's WebSocket endpoint authenticates with its `token` query parameter, and both endpoints require the active Manager holder's `stream_id`. The WAV example can construct these with `--wav file.wav --core http://127.0.0.1:port --stream-id ID --token TOKEN`; an existing Core event stream and Manager voice lease are required. Treat URLs containing tokens as secrets.
 
@@ -21,6 +21,10 @@ With user approval, barge detection is gated for the first 600 ms of a reply's a
 Replies are played through the VoiceProcessingIO output (the AEC reference), whose own output gain is reduced; replies therefore receive +9 dB make-up gain (`NEXUS_VOICE_REPLY_GAIN_DB` overrides the dB value) with a peak limiter at 0.98 and a 100 ms release. Earcons are not boosted. VPIO other-audio ducking is configured with advanced ducking off and level Min.
 
 While playback is audible (and its 120 ms tail), Trelis barge frames are dropped unless the mic frame RMS exceeds an adaptive threshold of `max(0.06, 3 x echo_floor)`, where `echo_floor` is a slow EMA of mic RMS during audible playback in the call. Two consecutive 20 ms frames above the threshold are required, then the buffered onset frames are forwarded. `NEXUS_VOICE_BARGE_RMS` overrides the 0.06 floor; `NEXUS_LIVE_HEADPHONES=1` bypasses the gate. Outside playback turn detection is unchanged.
+
+## Capture limit
+
+A turn is capped at 45 s (`turn::MAX_CAPTURE`). If it still reaches the cap, the capture is cut at the last trailing-silence frame in the final 2 s when one exists, rather than mid-word; with no silence in that window the full capture is sent.
 
 ## AEC check
 
