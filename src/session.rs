@@ -301,12 +301,12 @@ fn run(
                     }
                 }
                 Action::Fallback => emit(VoiceEvent::Fallback, &mut log),
-                Action::Check { id, samples } => {
+                Action::Check { id, samples, trailing_ms } => {
                     let url = config.turn_check_url.clone();
                     let headers = config.headers.clone();
                     let tx = check_tx.clone();
                     thread::spawn(move || {
-                        let result = client::turn_check(&url, &headers, &samples);
+                        let result = client::turn_check(&url, &headers, &samples, trailing_ms);
                         let _ = tx.send((id, result));
                     });
                 }

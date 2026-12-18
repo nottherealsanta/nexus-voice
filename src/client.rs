@@ -103,12 +103,14 @@ pub fn turn_check(
     url: &str,
     headers: &[(String, String)],
     samples: &[f32],
+    trailing_ms: u32,
 ) -> Result<bool, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(1))
         .build();
+    let separator = if url.contains('?') { '&' } else { '?' };
     let mut request = agent
-        .post(url)
+        .post(&format!("{url}{separator}trailing_ms={trailing_ms}"))
         .set("Content-Type", "application/octet-stream");
     for (name, value) in headers {
         request = request.set(name, value);

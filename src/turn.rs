@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 
 pub const FRAME_SAMPLES: usize = 320;
 const CHECK_AFTER: usize = 19;
+const LATE_CHECK_AFTER: usize = 60;
+const FRAME_MS: u64 = 20;
 const FALLBACK: usize = 125;
 const MAX_CAPTURE: usize = 750;
 const MAX_PAUSE: usize = 60;
@@ -16,7 +18,7 @@ pub enum Action {
     BargeFrame(Box<Frame>),
     PlaybackStopped,
     Fallback,
-    Check { id: u64, samples: Vec<f32> },
+    Check { id: u64, samples: Vec<f32>, trailing_ms: u32 },
     Send(Vec<f32>),
 }
 
@@ -80,13 +82,18 @@ impl TurnDetector {
     /// Complete a previous check. `id` identifies the capture and pause in which it was issued.
     pub fn check_result(&mut self, id: u64, finished: bool) -> Vec<Action> {
         let mut actions = Vec::new();
-        if id == self.capture_id.wrapping_mul(1024).wrapping_add(self.pause)
-            && finished
-            && self.loud_run == 0
-        {
+        let base = self.capture_id.wrapping_mul(1024).wrapping_add(self.pause);
+        if (id >> 1) == base && finished && self.loud_run == 0 {
             self.finish(&mut actions);
         }
         actions
+    }
+    fn check_id(&self, late: bool) -> u64 {
+        self.capture_id
+            .wrapping_mul(1024)
+            .wrapping_add(self.pause)
+            .wrapping_mul(2)
+            .wrapping_add(u64::from(late))
     }
     /// `playing` includes the reference's 120 ms tail; `audible` excludes it.
     /// `guarded` covers earcon playback and its 150 ms tail.
@@ -194,12 +201,13 @@ impl TurnDetector {
             } else {
                 self.reset_capture();
             }
-        } else if self.trailing == CHECK_AFTER {
+        } else if self.trailing == CHECK_AFTER || self.trailing == LATE_CHECK_AFTER {
             if self.voiced >= 7 {
                 let samples = self.audio();
                 out.push(Action::Check {
-                    id: self.capture_id.wrapping_mul(1024).wrapping_add(self.pause),
+                    id: self.check_id(self.trailing == LATE_CHECK_AFTER),
                     samples: samples[samples.len().saturating_sub(128_000)..].to_vec(),
+                    trailing_ms: (self.trailing as u64 * FRAME_MS) as u32,
                 });
             } else {
                 self.reset_capture();
@@ -243,6 +251,78 @@ mod tests {
             .frame([0.0; 320], false, false, false, false, false)
             .iter()
             .any(|a| matches!(a, Action::Send(_))));
+    }
+    #[test]
+    fn long_pause_checks_again_at_1200_ms() {
+        let mut d = TurnDetector::new();
+        for _ in 0..20 {
+            d.frame([0.0; 320], false, false, false, false, false);
+        }
+        for _ in 0..10 {
+            d.frame([0.1; 320], false, false, false, false, false);
+        }
+        let mut checks = Vec::new();
+        for _ in 0..65 {
+            for a in d.frame([0.0; 320], false, false, false, false, false) {
+                if let Action::Check { id, trailing_ms, .. } = a {
+                    checks.push((id, trailing_ms));
+                }
+            }
+        }
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].1, 380);
+        assert_eq!(checks[1].1, 1200);
+        assert_ne!(checks[0].0, checks[1].0);
+    }
+    #[test]
+    fn finished_first_check_skips_late_check() {
+        let mut d = TurnDetector::new();
+        for _ in 0..20 {
+            d.frame([0.0; 320], false, false, false, false, false);
+        }
+        for _ in 0..10 {
+            d.frame([0.1; 320], false, false, false, false, false);
+        }
+        let mut first_id = 0;
+        for _ in 0..19 {
+            for a in d.frame([0.0; 320], false, false, false, false, false) {
+                if let Action::Check { id, .. } = a {
+                    first_id = id;
+                }
+            }
+        }
+        assert_ne!(first_id, 0);
+        let sent = d.check_result(first_id, true);
+        assert!(sent.iter().any(|a| matches!(a, Action::Send(_))));
+        for _ in 0..46 {
+            assert!(!d
+                .frame([0.0; 320], false, false, false, false, false)
+                .iter()
+                .any(|a| matches!(a, Action::Check { .. })));
+        }
+    }
+    #[test]
+    fn stale_late_result_ignored_after_finish() {
+        let mut d = TurnDetector::new();
+        for _ in 0..20 {
+            d.frame([0.0; 320], false, false, false, false, false);
+        }
+        for _ in 0..10 {
+            d.frame([0.1; 320], false, false, false, false, false);
+        }
+        let mut first_id = 0;
+        for _ in 0..19 {
+            for a in d.frame([0.0; 320], false, false, false, false, false) {
+                if let Action::Check { id, .. } = a {
+                    first_id = id;
+                }
+            }
+        }
+        assert!(d.check_result(first_id, true).iter().any(|a| matches!(a, Action::Send(_))));
+        for _ in 0..46 {
+            d.frame([0.0; 320], false, false, false, false, false);
+        }
+        assert!(d.check_result(first_id, true).is_empty());
     }
     #[test]
     fn guard_prevents_onset() {
