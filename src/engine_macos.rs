@@ -25,6 +25,13 @@ const DEFAULT_REPLY_GAIN_DB: f32 = 9.0;
 const LIMITER_CEILING: f32 = 0.98;
 const LIMITER_RELEASE_MS: f32 = 100.0;
 
+#[derive(Clone, Copy)]
+struct CaptureConfig {
+    rate: u32,
+    frame_len: usize,
+    legacy: bool,
+}
+
 fn parse_reply_gain_db(raw: Option<&str>) -> f32 {
     raw.and_then(|value| value.trim().parse::<f32>().ok())
         .filter(|value| value.is_finite() && *value >= 0.0)
@@ -64,6 +71,7 @@ pub struct Engine {
     capture: bool,
     pending: Arc<AtomicUsize>,
     frames: Option<Receiver<[f32; 320]>>,
+    captured_frames: Option<Receiver<Vec<f32>>>,
     raw: Option<Receiver<Vec<f32>>>,
     captured: Arc<AtomicUsize>,
     raw_dropped: Arc<AtomicUsize>,
@@ -101,16 +109,41 @@ fn push_envelope(
 
 impl Engine {
     pub fn start(voice_processing: bool, rate_out: u32) -> Result<Self, String> {
-        Self::create(voice_processing, rate_out, true)
+        Self::create(
+            voice_processing,
+            rate_out,
+            Some(CaptureConfig { rate: 16_000, frame_len: 320, legacy: true }),
+        )
+    }
+    /// Start with capture resampled to the caller's rate and frame size.
+    pub fn start_with_capture(
+        voice_processing: bool,
+        rate_out: u32,
+        capture_rate: u32,
+        capture_frame: usize,
+    ) -> Result<Self, String> {
+        if capture_rate == 0 || capture_frame == 0 {
+            return Err("invalid capture rate or frame length".into());
+        }
+        Self::create(
+            voice_processing,
+            rate_out,
+            Some(CaptureConfig { rate: capture_rate, frame_len: capture_frame, legacy: false }),
+        )
     }
     /// Start playback without installing a microphone tap (for the earcon demo).
     pub fn start_output_only(rate_out: u32) -> Result<Self, String> {
-        Self::create(false, rate_out, false)
+        Self::create(false, rate_out, None)
     }
-    fn create(voice_processing: bool, rate_out: u32, capture: bool) -> Result<Self, String> {
+    fn create(
+        voice_processing: bool,
+        rate_out: u32,
+        capture: Option<CaptureConfig>,
+    ) -> Result<Self, String> {
         if rate_out == 0 {
             return Err("invalid output rate".into());
         }
+        let capturing = capture.is_some();
         unsafe {
             let engine = AVAudioEngine::new();
             let input = engine.inputNode();
@@ -149,14 +182,36 @@ impl Engine {
             let (raw_tx, raw_rx) = mpsc::sync_channel::<Vec<f32>>(512);
             let tap_captured = Arc::clone(&captured);
             let tap_dropped = Arc::clone(&raw_dropped);
-            let frames = if capture {
+            let (frames, captured_frames) = if let Some(cfg) = capture {
                 let (chunks_tx, chunks_rx) = mpsc::sync_channel::<Vec<f32>>(32);
-                let (frames_tx, frames_rx) = mpsc::sync_channel(100);
+                let (legacy_tx, legacy_rx) = if cfg.legacy {
+                    let (tx, rx) = mpsc::sync_channel::<[f32; 320]>(100);
+                    (Some(tx), Some(rx))
+                } else {
+                    (None, None)
+                };
+                let (frames_tx, frames_rx) = if cfg.legacy {
+                    (None, None)
+                } else {
+                    let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(100);
+                    (Some(tx), Some(rx))
+                };
                 thread::spawn(move || {
-                    let mut resampler = Resampler::new(input_rate).expect("valid rate");
+                    let mut resampler =
+                        Resampler::with_output(input_rate, cfg.rate, cfg.frame_len)
+                            .expect("valid capture config");
                     while let Ok(chunk) = chunks_rx.recv() {
-                        for frame in resampler.push(&chunk) {
-                            if frames_tx.try_send(frame).is_err() {
+                        for frame in resampler.push_frames(&chunk) {
+                            let sent = if let Some(tx) = &legacy_tx {
+                                let fixed: [f32; 320] =
+                                    frame.try_into().expect("legacy frame length");
+                                tx.try_send(fixed).is_ok()
+                            } else if let Some(tx) = &frames_tx {
+                                tx.try_send(frame).is_ok()
+                            } else {
+                                true
+                            };
+                            if !sent {
                                 break;
                             }
                         }
@@ -183,13 +238,13 @@ impl Engine {
                     Some(&input_format),
                     RcBlock::as_ptr(&tap),
                 );
-                Some(frames_rx)
+                (legacy_rx, frames_rx)
             } else {
-                None
+                (None, None)
             };
             engine.prepare();
             if let Err(e) = engine.startAndReturnError() {
-                if capture {
+                if capturing {
                     input.removeTapOnBus(0);
                 }
                 return Err(format!("AVAudioEngine start: {e:?}"));
@@ -202,10 +257,11 @@ impl Engine {
                 reply_format,
                 earcon_format,
                 input_rate,
-                capture,
+                capture: capturing,
                 pending: Arc::new(AtomicUsize::new(0)),
                 frames,
-                raw: if capture { Some(raw_rx) } else { None },
+                captured_frames,
+                raw: if capturing { Some(raw_rx) } else { None },
                 captured,
                 raw_dropped,
                 input_channels,
@@ -242,6 +298,43 @@ impl Engine {
     }
     pub fn take_frames(&mut self) -> Option<Receiver<[f32; 320]>> {
         self.frames.take()
+    }
+    pub fn take_capture_frames(&mut self) -> Option<Receiver<Vec<f32>>> {
+        self.captured_frames.take()
+    }
+    /// Schedule raw mono f32 samples at `rate_out`, without reply gain or limiting.
+    pub fn play_raw_f32(&mut self, samples: &[f32]) -> Result<(), String> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            let buffer = pcm_buffer(&self.reply_format, samples)?;
+            let pending = Arc::clone(&self.pending);
+            pending.fetch_add(1, Ordering::SeqCst);
+            let done = RcBlock::new(move |_kind: AVAudioPlayerNodeCompletionCallbackType| {
+                let _ =
+                    pending.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            });
+            self.reply
+                .scheduleBuffer_completionCallbackType_completionHandler(
+                    &buffer,
+                    AVAudioPlayerNodeCompletionCallbackType::DataPlayedBack,
+                    RcBlock::as_ptr(&done),
+                );
+            if !self.reply.isPlaying() {
+                self.reply.play();
+            }
+        }
+        Ok(())
+    }
+    /// Stop playback and drop all scheduled buffers.
+    pub fn clear_playback(&mut self) {
+        self.limiter_gain = 1.0;
+        self.clear_speech_level();
+        self.pending = Arc::new(AtomicUsize::new(0));
+        unsafe {
+            self.reply.stop();
+        }
     }
     pub fn play_reply(&mut self, pcm16: &[i16]) -> Result<(), String> {
         self.play_reply_with_delay(pcm16, 0.055)
@@ -352,15 +445,10 @@ impl Engine {
         self.clear_speech_level();
     }
     pub fn stop_reply(&mut self) {
-        self.limiter_gain = 1.0;
-        self.clear_speech_level();
         self.total_played += self.current_run_played();
         self.run_sample = 0;
         self.run_completed = Arc::new(AtomicUsize::new(0));
-        unsafe {
-            self.reply.stop();
-        }
-        self.pending = Arc::new(AtomicUsize::new(0));
+        self.clear_playback();
     }
     pub fn reply_playing(&self) -> bool {
         self.pending.load(Ordering::SeqCst) != 0

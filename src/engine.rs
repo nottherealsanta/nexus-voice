@@ -22,9 +22,11 @@ impl Engine {
     }
 }
 
-/// Converts arbitrary mono input chunks into 320-sample 16 kHz frames.
+/// Converts arbitrary mono input chunks into fixed-size frames at a chosen output rate.
 pub struct Resampler {
     rate: u32,
+    out_rate: u32,
+    frame_len: usize,
     input: VecDeque<f32>,
     base: i64,
     next_num: u64,
@@ -33,30 +35,40 @@ pub struct Resampler {
 
 impl Resampler {
     pub fn new(input_rate: u32) -> Result<Self, &'static str> {
-        if input_rate == 0 {
-            return Err("input rate must be nonzero");
+        Self::with_output(input_rate, 16_000, 320)
+    }
+
+    pub fn with_output(
+        input_rate: u32,
+        out_rate: u32,
+        frame_len: usize,
+    ) -> Result<Self, &'static str> {
+        if input_rate == 0 || out_rate == 0 || frame_len == 0 {
+            return Err("rates and frame length must be nonzero");
         }
         Ok(Self {
             rate: input_rate,
+            out_rate,
+            frame_len,
             input: VecDeque::new(),
             base: 0,
             next_num: 0,
-            output: Vec::with_capacity(320),
+            output: Vec::with_capacity(frame_len),
         })
     }
 
-    /// Feed samples and receive any newly completed 20 ms frames.
-    pub fn push(&mut self, samples: &[f32]) -> Vec<[f32; 320]> {
+    /// Feed samples and receive any newly completed output frames.
+    pub fn push_frames(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
         self.input.extend(samples.iter().copied());
         let mut frames = Vec::new();
         const HALF: i64 = 32;
-        let cutoff = (16_000.0 / self.rate as f64).min(1.0);
+        let cutoff = (self.out_rate as f64 / self.rate as f64).min(1.0);
         loop {
-            let center = (self.next_num / 16_000) as i64;
+            let center = (self.next_num / self.out_rate as u64) as i64;
             if center + HALF >= self.base + self.input.len() as i64 {
                 break;
             }
-            let pos = self.next_num as f64 / 16_000.0;
+            let pos = self.next_num as f64 / self.out_rate as f64;
             let mut sum = 0.0;
             let mut weight = 0.0;
             for i in (center - HALF + 1)..=(center + HALF) {
@@ -73,18 +85,26 @@ impl Resampler {
                 weight += kernel;
             }
             self.output.push((sum / weight) as f32);
-            if self.output.len() == 320 {
-                frames.push(self.output.as_slice().try_into().expect("frame length"));
+            if self.output.len() == self.frame_len {
+                frames.push(self.output.clone());
                 self.output.clear();
             }
             self.next_num += self.rate as u64;
-            let keep = (self.next_num / 16_000) as i64 - HALF;
+            let keep = (self.next_num / self.out_rate as u64) as i64 - HALF;
             while self.base < keep && !self.input.is_empty() {
                 self.input.pop_front();
                 self.base += 1;
             }
         }
         frames
+    }
+
+    /// Feed samples and receive any newly completed 320-sample 16 kHz frames.
+    pub fn push(&mut self, samples: &[f32]) -> Vec<[f32; 320]> {
+        self.push_frames(samples)
+            .into_iter()
+            .map(|frame| frame.try_into().expect("320-sample frame"))
+            .collect()
     }
 }
 
@@ -117,5 +137,18 @@ mod tests {
             .flatten()
             .fold(0.0_f32, |m, x| m.max(x.abs()));
         assert!(peak < 0.01, "{peak}");
+    }
+    #[test]
+    fn configurable_output_rate_and_frame_size() {
+        let input: Vec<_> = (0..48_000)
+            .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let mut resampler = Resampler::with_output(48_000, 24_000, 480).unwrap();
+        let frames = resampler.push_frames(&input);
+        assert_eq!(frames.len(), 49);
+        assert!(frames.iter().all(|frame| frame.len() == 480));
+        let power =
+            frames.iter().flatten().map(|x| x * x).sum::<f32>() / (49 * 480) as f32;
+        assert!((power - 0.5).abs() < 0.01);
     }
 }
