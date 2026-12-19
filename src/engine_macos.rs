@@ -2,8 +2,8 @@ use super::Resampler;
 use block2::RcBlock;
 use objc2::{rc::Retained, AllocAnyThread};
 use objc2_avf_audio::{
-    AVAudioEngine, AVAudioFormat, AVAudioInputNode, AVAudioPCMBuffer, AVAudioPlayerNode,
-    AVAudioPlayerNodeCompletionCallbackType, AVAudioTime,
+    AVAudioEngine, AVAudioFormat, AVAudioInputNode, AVAudioMixing, AVAudioPCMBuffer,
+    AVAudioPlayerNode, AVAudioPlayerNodeCompletionCallbackType, AVAudioTime,
     AVAudioVoiceProcessingOtherAudioDuckingConfiguration,
     AVAudioVoiceProcessingOtherAudioDuckingLevel,
 };
@@ -15,6 +15,7 @@ use std::{
         Arc,
     },
     thread,
+    time::Duration,
 };
 
 extern "C" {
@@ -24,6 +25,42 @@ extern "C" {
 const DEFAULT_REPLY_GAIN_DB: f32 = 9.0;
 const LIMITER_CEILING: f32 = 0.98;
 const LIMITER_RELEASE_MS: f32 = 100.0;
+const FADE_IN_MS: u64 = 5;
+const FADE_OUT_MS: u64 = 8;
+const FADE_OUT_STEPS: usize = 32;
+
+fn ramp_gain(index: usize, steps: usize) -> f32 {
+    if steps <= 1 {
+        return if index == 0 { 0.0 } else { 1.0 };
+    }
+    if index >= steps - 1 {
+        1.0
+    } else {
+        index as f32 / (steps - 1) as f32
+    }
+}
+
+fn fade_in_len(rate: u32) -> usize {
+    ((rate as u64 * FADE_IN_MS) / 1000) as usize
+}
+
+fn apply_fade_in(samples: &mut [f32], rate: u32) {
+    let fade = fade_in_len(rate);
+    let len = fade.min(samples.len());
+    if len == 0 {
+        return;
+    }
+    let last = (len - 1).max(1) as f32;
+    for (i, sample) in samples.iter_mut().take(len).enumerate() {
+        *sample *= (i as f32 / last).min(1.0);
+    }
+}
+
+fn fade_out_gains(steps: usize) -> Vec<f32> {
+    (0..steps)
+        .map(|i| 1.0 - ramp_gain(i, steps))
+        .collect()
+}
 
 #[derive(Clone, Copy)]
 struct CaptureConfig {
@@ -326,6 +363,15 @@ impl Engine {
         if samples.is_empty() {
             return Ok(());
         }
+        let start = self.pending.load(Ordering::SeqCst) == 0;
+        let mut faded = Vec::new();
+        let samples = if start {
+            faded.extend_from_slice(samples);
+            apply_fade_in(&mut faded, self.rate_out);
+            faded.as_slice()
+        } else {
+            samples
+        };
         unsafe {
             let buffer = pcm_buffer(&self.reply_format, samples)?;
             let pending = Arc::clone(&self.pending);
@@ -346,13 +392,24 @@ impl Engine {
         }
         Ok(())
     }
-    /// Stop playback and drop all scheduled buffers.
+    /// Fade out briefly, then stop playback and drop all scheduled buffers.
     pub fn clear_playback(&mut self) {
         self.limiter_gain = 1.0;
         self.clear_speech_level();
         self.pending = Arc::new(AtomicUsize::new(0));
         unsafe {
+            if self.reply.isPlaying() {
+                let gains = fade_out_gains(FADE_OUT_STEPS);
+                let step = Duration::from_micros(FADE_OUT_MS * 1000 / (FADE_OUT_STEPS as u64 - 1));
+                for gain in gains.iter().skip(1) {
+                    self.reply.setVolume(*gain);
+                    thread::sleep(step);
+                }
+                // Let the audio render thread reach the silent end of the ramp before stop.
+                thread::sleep(Duration::from_millis(40));
+            }
             self.reply.stop();
+            self.reply.setVolume(1.0);
         }
     }
     pub fn play_reply(&mut self, pcm16: &[i16]) -> Result<(), String> {
@@ -596,5 +653,128 @@ mod limiter_tests {
         assert_eq!(parse_reply_gain_db(Some("0")), 0.0);
         assert_eq!(parse_reply_gain_db(Some("bad")), DEFAULT_REPLY_GAIN_DB);
         assert_eq!(parse_reply_gain_db(Some("-3")), DEFAULT_REPLY_GAIN_DB);
+    }
+
+    #[test]
+    #[ignore = "plays a short tone through the local audio device"]
+    fn captures_fade_out_on_clear() {
+        let mut engine = Engine::start_output_only(24_000).unwrap();
+        let mixer = unsafe { engine.engine.mainMixerNode() };
+        let format = unsafe { mixer.outputFormatForBus(0) };
+        let tap_rate = unsafe { format.sampleRate().round() as usize };
+        let channels = unsafe { format.channelCount().max(1) as usize };
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(512);
+        let tap = RcBlock::new(
+            move |buffer: NonNull<AVAudioPCMBuffer>, _when: NonNull<AVAudioTime>| {
+                let (n, data) = unsafe {
+                    let buffer = buffer.as_ref();
+                    (buffer.frameLength() as usize, buffer.floatChannelData())
+                };
+                if data.is_null() || n == 0 {
+                    return;
+                }
+                let mut mixed = vec![0.0_f32; n];
+                for ch in 0..channels {
+                    let samples = unsafe { std::slice::from_raw_parts((*data.add(ch)).as_ptr(), n) };
+                    for (dst, sample) in mixed.iter_mut().zip(samples) {
+                        *dst += *sample / channels as f32;
+                    }
+                }
+                let _ = tx.try_send(mixed);
+            },
+        );
+        unsafe {
+            mixer.installTapOnBus_bufferSize_format_block(
+                0,
+                512,
+                Some(&format),
+                RcBlock::as_ptr(&tap),
+            );
+        }
+        let tone: Vec<f32> = (0..480)
+            .map(|i| {
+                0.25 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 24_000.0).sin()
+            })
+            .collect();
+        for _ in 0..20 {
+            engine.play_raw_f32(&tone).unwrap();
+        }
+        thread::sleep(Duration::from_millis(80));
+        engine.clear_playback();
+        thread::sleep(Duration::from_millis(120));
+        unsafe {
+            mixer.removeTapOnBus(0);
+        }
+        drop(engine);
+        let mut captured = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            captured.extend(chunk);
+        }
+        let last = captured
+            .iter()
+            .rposition(|sample| sample.abs() > 1e-5)
+            .expect("captured tone");
+        let fade_len = (tap_rate * FADE_OUT_MS as usize / 1000).max(1);
+        let start = last.saturating_sub(fade_len);
+        let peak = captured[..=start]
+            .iter()
+            .fold(0.0_f32, |m, x| m.max(x.abs()));
+        let tail_peak = captured[start..=last]
+            .iter()
+            .fold(0.0_f32, |m, x| m.max(x.abs()));
+        let max_step = captured[start..=last]
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0_f32, f32::max);
+        let bins = 8;
+        let bin_len = ((last - start) / bins).max(1);
+        let mut peaks = Vec::new();
+        for bin in 0..bins {
+            let from = start + bin * bin_len;
+            let to = (start + (bin + 1) * bin_len).min(last + 1);
+            peaks.push(
+                captured[from..to]
+                    .iter()
+                    .fold(0.0_f32, |m, x| m.max(x.abs())),
+            );
+        }
+        println!(
+            "tap_rate={tap_rate} channels={channels} peak={peak:.4} tail_peak={tail_peak:.4} max_step={max_step:.4} fade_peaks={peaks:?}"
+        );
+        assert!(peak > 0.15, "tone was not captured: peak={peak}");
+        assert!(max_step < peak * 0.2, "abrupt step {max_step} vs peak {peak}");
+        assert!(peaks.last().copied().unwrap() < peaks[0] * 0.35, "{peaks:?}");
+    }
+
+    #[test]
+    fn fade_in_starts_at_silence_and_reaches_unity() {
+        let mut first = vec![1.0_f32; 480];
+        apply_fade_in(&mut first, 24_000);
+        let fade = fade_in_len(24_000);
+        assert_eq!(fade, 120);
+        assert_eq!(first[0], 0.0);
+        assert!((first[fade - 1] - 1.0).abs() < 1e-6);
+        for pair in first[..fade].windows(2) {
+            assert!(pair[1] > pair[0]);
+        }
+        assert!(first[fade..].iter().all(|sample| *sample == 1.0));
+        let mut next = vec![1.0_f32; 480];
+        let mut short = vec![1.0_f32; 12];
+        apply_fade_in(&mut short, 24_000);
+        assert_eq!(short[0], 0.0);
+        assert!(short.last().copied().unwrap() > 0.9);
+        apply_fade_in(&mut next, 0);
+        assert_eq!(next, vec![1.0_f32; 480]);
+    }
+
+    #[test]
+    fn fade_out_reaches_zero_before_stop() {
+        let gains = fade_out_gains(FADE_OUT_STEPS);
+        assert_eq!(gains.len(), FADE_OUT_STEPS);
+        assert_eq!(gains[0], 1.0);
+        assert_eq!(*gains.last().unwrap(), 0.0);
+        for pair in gains.windows(2) {
+            assert!(pair[1] < pair[0], "{pair:?}");
+        }
     }
 }
