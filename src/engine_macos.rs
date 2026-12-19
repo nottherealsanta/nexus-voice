@@ -72,6 +72,7 @@ pub struct Engine {
     pending: Arc<AtomicUsize>,
     frames: Option<Receiver<[f32; 320]>>,
     captured_frames: Option<Receiver<Vec<f32>>>,
+    channel_chunks: Option<Receiver<Vec<Vec<f32>>>>,
     raw: Option<Receiver<Vec<f32>>>,
     captured: Arc<AtomicUsize>,
     raw_dropped: Arc<AtomicUsize>,
@@ -169,7 +170,8 @@ impl Engine {
             let reply_format = format(rate_out)?;
             let mixer = engine.mainMixerNode();
             if voice_processing {
-                engine.connect_to_format(&mixer, &output, Some(&earcon_format));
+                // Voice processing requires matching input-node output and output-node input formats.
+                engine.connect_to_format(&mixer, &output, Some(&input_format));
             }
             let reply = AVAudioPlayerNode::new();
             let earcon = AVAudioPlayerNode::new();
@@ -180,6 +182,7 @@ impl Engine {
             let captured = Arc::new(AtomicUsize::new(0));
             let raw_dropped = Arc::new(AtomicUsize::new(0));
             let (raw_tx, raw_rx) = mpsc::sync_channel::<Vec<f32>>(512);
+            let (channel_tx, channel_rx) = mpsc::sync_channel::<Vec<Vec<f32>>>(512);
             let tap_captured = Arc::clone(&captured);
             let tap_dropped = Arc::clone(&raw_dropped);
             let (frames, captured_frames) = if let Some(cfg) = capture {
@@ -224,6 +227,13 @@ impl Engine {
                         let channels = buffer.floatChannelData();
                         if !channels.is_null() && n > 0 {
                             let data = std::slice::from_raw_parts((*channels).as_ptr(), n);
+                            let all: Vec<Vec<f32>> = (0..input_channels as usize)
+                                .map(|ch| {
+                                    let ptr = *channels.add(ch);
+                                    std::slice::from_raw_parts(ptr.as_ptr(), n).to_vec()
+                                })
+                                .collect();
+                            let _ = channel_tx.try_send(all);
                             tap_captured.fetch_add(n, Ordering::SeqCst);
                             if raw_tx.try_send(data.to_vec()).is_err() {
                                 tap_dropped.fetch_add(1, Ordering::SeqCst);
@@ -261,6 +271,7 @@ impl Engine {
                 pending: Arc::new(AtomicUsize::new(0)),
                 frames,
                 captured_frames,
+                channel_chunks: if capturing { Some(channel_rx) } else { None },
                 raw: if capturing { Some(raw_rx) } else { None },
                 captured,
                 raw_dropped,
@@ -287,6 +298,11 @@ impl Engine {
     pub fn voice_processing_enabled(&self) -> bool {
         unsafe { self.input.isVoiceProcessingEnabled() }
     }
+    pub fn set_voice_processing_agc(&mut self, enabled: bool) {
+        unsafe {
+            self.input.setVoiceProcessingAGCEnabled(enabled);
+        }
+    }
     pub fn captured_samples(&self) -> usize {
         self.captured.load(Ordering::SeqCst)
     }
@@ -301,6 +317,9 @@ impl Engine {
     }
     pub fn take_capture_frames(&mut self) -> Option<Receiver<Vec<f32>>> {
         self.captured_frames.take()
+    }
+    pub fn take_channel_chunks(&mut self) -> Option<Receiver<Vec<Vec<f32>>>> {
+        self.channel_chunks.take()
     }
     /// Schedule raw mono f32 samples at `rate_out`, without reply gain or limiting.
     pub fn play_raw_f32(&mut self, samples: &[f32]) -> Result<(), String> {
